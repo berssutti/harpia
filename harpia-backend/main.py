@@ -6,11 +6,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import text, or_
 from loguru import logger
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Lock
 from collections import deque
 from contextlib import asynccontextmanager
+from concurrent.futures import Future
 from typing import Optional
+from urllib.parse import urlsplit
 import asyncio
 import json
 import os
@@ -26,7 +28,20 @@ import database
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     logger.info("Starting Harpia Backend API")
-    yield
+    try:
+        await asyncio.to_thread(run_retention_cleanup)
+    except Exception:
+        logger.exception("Initial alert retention cleanup failed.")
+
+    cleanup_task = asyncio.create_task(retention_maintenance_loop())
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title="Harpia API", lifespan=lifespan)
@@ -56,6 +71,13 @@ def _positive_int_env(name: str, default: int) -> int:
 
 WORKER_STALE_AFTER_SECONDS = _positive_int_env("WORKER_STALE_AFTER_SECONDS", 90)
 TELEGRAM_COMMAND_TTL_SECONDS = _positive_int_env("TELEGRAM_COMMAND_TTL_SECONDS", 600)
+WORKER_CONTEXT_TIMEOUT_SECONDS = _positive_int_env(
+    "WORKER_CONTEXT_TIMEOUT_SECONDS", 25
+)
+DEFAULT_RETENTION_DAYS = 30
+RETENTION_CLEANUP_INTERVAL_SECONDS = 60 * 60
+MAX_PENDING_CONTEXT_REQUESTS = 8
+CONTEXT_REQUEST_TTL_SECONDS = WORKER_CONTEXT_TIMEOUT_SECONDS + 5
 
 
 def utcnow() -> datetime:
@@ -129,23 +151,37 @@ class EventBroker:
     """
 
     def __init__(self):
-        self._subscribers: set[asyncio.Queue] = set()
+        self._subscribers: dict[
+            asyncio.Queue, Optional[asyncio.AbstractEventLoop]
+        ] = {}
 
     def subscribe(self) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=100)
-        self._subscribers.add(queue)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        self._subscribers[queue] = loop
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue) -> None:
-        self._subscribers.discard(queue)
+        self._subscribers.pop(queue, None)
 
-    def publish(self, payload: dict) -> None:
+    @staticmethod
+    def _enqueue(queue: asyncio.Queue, message) -> None:
+        try:
+            queue.put_nowait(message)
+        except asyncio.QueueFull:
+            logger.warning("SSE client queue is full; dropping an event.")
+
+    def publish(self, payload: dict, event_name: Optional[str] = None) -> None:
         message = json.dumps(payload, ensure_ascii=False)
-        for queue in list(self._subscribers):
-            try:
-                queue.put_nowait(message)
-            except asyncio.QueueFull:
-                logger.warning("SSE client queue is full; dropping an event.")
+        item = (event_name, message) if event_name else message
+        for queue, loop in list(self._subscribers.items()):
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(self._enqueue, queue, item)
+            else:
+                self._enqueue(queue, item)
 
 
 event_broker = EventBroker()
@@ -195,6 +231,150 @@ class CommandQueue:
 
 
 worker_commands = CommandQueue(TELEGRAM_COMMAND_TTL_SECONDS)
+
+
+class WorkerContextRequestQueue:
+    """Correlates short-lived context lookups without storing message content."""
+
+    def __init__(self, max_pending: int, ttl_seconds: int):
+        self._max_pending = max_pending
+        self._ttl_seconds = ttl_seconds
+        self._requests: deque[dict] = deque()
+        self._pending: dict[str, Future] = {}
+        self._lock = Lock()
+
+    def add(self, chat_id: str, message_id: str) -> Optional[tuple[str, Future]]:
+        now = time.monotonic()
+        with self._lock:
+            self._prune(now)
+            if len(self._pending) >= self._max_pending:
+                return None
+
+            request_id = str(uuid.uuid4())
+            future: Future = Future()
+            self._pending[request_id] = future
+            self._requests.append(
+                {
+                    "request_id": request_id,
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "expires_at": now + self._ttl_seconds,
+                }
+            )
+            return request_id, future
+
+    def _prune(self, now: float) -> None:
+        while self._requests and self._requests[0]["expires_at"] <= now:
+            request = self._requests.popleft()
+            self._pending.pop(request["request_id"], None)
+
+    def consume(self, limit: int) -> list[dict]:
+        now = time.monotonic()
+        requests = []
+        with self._lock:
+            self._prune(now)
+            while self._requests and len(requests) < limit:
+                request = self._requests.popleft()
+                if (
+                    request["expires_at"] > now
+                    and request["request_id"] in self._pending
+                ):
+                    requests.append(
+                        {
+                            "request_id": request["request_id"],
+                            "chat_id": request["chat_id"],
+                            "message_id": request["message_id"],
+                        }
+                    )
+        return requests
+
+    def complete(self, result: schemas.WorkerContextResult) -> bool:
+        with self._lock:
+            future = self._pending.get(result.request_id)
+            if future is None or future.done():
+                return False
+            future.set_result(result)
+            return True
+
+    def discard(self, request_id: str) -> None:
+        with self._lock:
+            future = self._pending.pop(request_id, None)
+            if future is not None and not future.done():
+                future.cancel()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._requests.clear()
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for future in pending:
+            if not future.done():
+                future.cancel()
+
+
+worker_context_requests = WorkerContextRequestQueue(
+    MAX_PENDING_CONTEXT_REQUESTS,
+    CONTEXT_REQUEST_TTL_SECONDS,
+)
+
+
+def get_retention_settings(db: Session) -> Optional[models.RetentionSettings]:
+    """Return an explicitly configured policy; absence means no retention."""
+    return db.get(models.RetentionSettings, 1)
+
+
+def purge_expired_alerts(
+    db: Session,
+    retention_days: int,
+    now: Optional[datetime] = None,
+) -> int:
+    cutoff = (now or utcnow()) - timedelta(days=retention_days)
+    return (
+        db.query(models.Alert)
+        .filter(models.Alert.received_at < cutoff)
+        .delete(synchronize_session=False)
+    )
+
+
+def _publish_feed_reset(retention_days: int, deleted_alerts: int) -> None:
+    if deleted_alerts:
+        event_broker.publish(
+            {
+                "retention_days": retention_days,
+                "deleted_alerts": deleted_alerts,
+            },
+            event_name="feed-reset",
+        )
+
+
+def run_retention_cleanup() -> int:
+    db = database.SessionLocal()
+    try:
+        settings = get_retention_settings(db)
+        if settings is None:
+            return 0
+        deleted_alerts = purge_expired_alerts(db, settings.retention_days)
+        db.commit()
+        _publish_feed_reset(settings.retention_days, deleted_alerts)
+        if deleted_alerts:
+            logger.info(
+                f"Alert retention cleanup removed {deleted_alerts} expired alerts."
+            )
+        return deleted_alerts
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+async def retention_maintenance_loop() -> None:
+    while True:
+        await asyncio.sleep(RETENTION_CLEANUP_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(run_retention_cleanup)
+        except Exception:
+            logger.exception("Scheduled alert retention cleanup failed.")
 
 
 def check_database(db: Session):
@@ -307,7 +487,14 @@ def get_health(db: Session = Depends(database.get_db)):
 def get_system_status(db: Session = Depends(database.get_db)):
     state = get_worker_state(db)
     analyzed_total = state.analyzed_total if state else 0
-    alerts_count = db.query(models.Alert).count()
+    retention_settings = db.get(models.RetentionSettings, 1)
+    alerts_query = db.query(models.Alert)
+    if retention_settings is not None:
+        alerts_query = alerts_query.filter(
+            models.Alert.received_at
+            >= utcnow() - timedelta(days=retention_settings.retention_days)
+        )
+    alerts_count = alerts_query.count()
 
     return {
         "telegram": telegram_status_payload(state),
@@ -317,6 +504,63 @@ def get_system_status(db: Session = Depends(database.get_db)):
             "analyzed_messages": analyzed_total,
             "alerts": alerts_count,
         },
+    }
+
+
+@app.get("/settings/retention")
+def read_retention_settings(db: Session = Depends(database.get_db)):
+    settings = get_retention_settings(db)
+    return {
+        "enabled": settings is not None,
+        "retention_days": (
+            settings.retention_days if settings else DEFAULT_RETENTION_DAYS
+        ),
+    }
+
+
+@app.post("/settings/retention")
+def update_retention_settings(
+    data: schemas.RetentionSettingsUpdate,
+    db: Session = Depends(database.get_db),
+):
+    settings = get_retention_settings(db)
+    previous_retention_days = (
+        settings.retention_days if settings is not None else None
+    )
+    if not data.enabled:
+        if settings is not None:
+            db.delete(settings)
+            db.commit()
+        return {
+            "enabled": False,
+            "retention_days": DEFAULT_RETENTION_DAYS,
+            "deleted_alerts": 0,
+        }
+
+    if settings is None:
+        settings = models.RetentionSettings(id=1)
+        db.add(settings)
+    settings.retention_days = data.retention_days
+    settings.updated_at = utcnow()
+    should_purge_now = (
+        previous_retention_days is None
+        or settings.retention_days < previous_retention_days
+    )
+    deleted_alerts = (
+        purge_expired_alerts(db, settings.retention_days)
+        if should_purge_now
+        else 0
+    )
+    db.commit()
+    _publish_feed_reset(settings.retention_days, deleted_alerts)
+    logger.info(
+        f"Alert retention updated to {settings.retention_days} days; "
+        f"{deleted_alerts} expired alerts removed."
+    )
+    return {
+        "enabled": True,
+        "retention_days": settings.retention_days,
+        "deleted_alerts": deleted_alerts,
     }
 
 
@@ -503,6 +747,9 @@ def delete_group(group_id: int, db: Session = Depends(database.get_db)):
         raise HTTPException(status_code=404, detail="Group not found")
 
     name = db_group.name
+    db.query(models.GroupSourceHealth).filter(
+        models.GroupSourceHealth.group_id == group_id
+    ).delete(synchronize_session=False)
     db.delete(db_group)
     db.commit()
     logger.info(f"Grupo monitorado removido: {name}")
@@ -615,9 +862,95 @@ def get_monitoring_config(db: Session = Depends(database.get_db)):
             {"value": item.value, "target_type": item.target_type}
             for item in watchlist
         ],
-        "groups": [{"name": group.name} for group in groups],
+        "groups": [
+            {
+                "id": group.id,
+                "name": group.name,
+                "telegram_chat_id": group.telegram_chat_id,
+            }
+            for group in groups
+        ],
         "generated_at": utcnow(),
     }
+
+
+@app.post("/internal/worker/sources/health", include_in_schema=False)
+def receive_source_health_report(
+    payload: schemas.WorkerSourceHealthReport,
+    db: Session = Depends(database.get_db),
+):
+    """Persist the latest health report for sources that are still configured."""
+    configured_ids = {
+        group_id
+        for (group_id,) in db.query(models.MonitoredGroup.id).all()
+    }
+    reports_by_group_id = {
+        report.group_id: report
+        for report in payload.reports
+        if report.group_id in configured_ids
+    }
+
+    existing_reports = {
+        report.group_id: report
+        for report in db.query(models.GroupSourceHealth)
+        .filter(models.GroupSourceHealth.group_id.in_(reports_by_group_id))
+        .all()
+    } if reports_by_group_id else {}
+
+    reported_at = utcnow()
+    for group_id, report in reports_by_group_id.items():
+        source_health = existing_reports.get(group_id)
+        if source_health is None:
+            source_health = models.GroupSourceHealth(group_id=group_id)
+            db.add(source_health)
+        source_health.instance_id = payload.instance_id
+        source_health.status = report.status
+        source_health.detail_code = report.detail_code
+        source_health.reported_at = reported_at
+
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/groups/status")
+def get_groups_status(db: Session = Depends(database.get_db)):
+    """Return configured sources and only their fresh, current-worker status."""
+    groups = db.query(models.MonitoredGroup).order_by(models.MonitoredGroup.id).all()
+    state = get_worker_state(db)
+    worker_fresh = worker_is_fresh(state)
+    health_by_group_id = {
+        health.group_id: health
+        for health in db.query(models.GroupSourceHealth)
+        .filter(
+            models.GroupSourceHealth.group_id.in_([group.id for group in groups])
+        )
+        .all()
+    } if groups else {}
+
+    sources = []
+    for group in groups:
+        health = health_by_group_id.get(group.id)
+        current_report = bool(
+            worker_fresh
+            and state
+            and health
+            and health.instance_id == state.instance_id
+        )
+        source_payload = {
+            "id": group.id,
+            "name": group.name,
+            "telegram_chat_id": group.telegram_chat_id,
+            "status": health.status if current_report else "unknown",
+            "last_reported_at": (
+                _as_utc(health.reported_at).isoformat()
+                if health and health.reported_at
+                else None
+            ),
+        }
+        if current_report:
+            source_payload["detail_code"] = health.detail_code
+        sources.append(source_payload)
+    return {"sources": sources}
 
 
 @app.get("/internal/worker/commands", include_in_schema=False)
@@ -766,6 +1099,12 @@ def get_feed_history(
     db: Session = Depends(database.get_db),
 ):
     query = db.query(models.Alert)
+    settings = db.get(models.RetentionSettings, 1)
+    if settings is not None:
+        query = query.filter(
+            models.Alert.received_at
+            >= utcnow() - timedelta(days=settings.retention_days)
+        )
 
     if q and q.strip():
         pattern = _like_pattern(q.strip())
@@ -811,6 +1150,103 @@ def get_feed_history(
     )
 
 
+def _safe_telegram_message_link(link: Optional[str], message_id: Optional[str]) -> Optional[str]:
+    if not link or not message_id or not message_id.isdigit():
+        return None
+    try:
+        parsed = urlsplit(link)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "t.me"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+    except ValueError:
+        return None
+
+    if re.fullmatch(r"/[A-Za-z][A-Za-z0-9_]{4,31}/[1-9][0-9]*", parsed.path):
+        if parsed.path.rsplit("/", 1)[-1] == message_id:
+            return link
+    return None
+
+
+@app.post(
+    "/feed/{alert_id}/context",
+    response_model=schemas.ContextLookupResponse,
+    response_model_exclude_none=True,
+)
+async def lookup_alert_reply_context(
+    alert_id: uuid.UUID,
+    db: Session = Depends(database.get_db),
+):
+    """Fetch a hit's replied-to message on demand; context is never persisted."""
+    alert = db.query(models.Alert).filter(models.Alert.id == str(alert_id)).first()
+    if alert is None:
+        raise HTTPException(status_code=404, detail="Alert not found")
+
+    if not worker_connected(get_worker_state(db)):
+        return {"status": "worker_offline"}
+
+    # Alert IDs are database-generated, but only numeric Telegram identifiers
+    # can be routed safely to the worker.
+    if (
+        re.fullmatch(r"-?[0-9]+", alert.telegram_group_id) is None
+        or re.fullmatch(r"[0-9]+", alert.telegram_message_id) is None
+    ):
+        return {"status": "unavailable"}
+
+    request = worker_context_requests.add(
+        alert.telegram_group_id,
+        alert.telegram_message_id,
+    )
+    if request is None:
+        raise HTTPException(status_code=429, detail="Too many context lookups")
+
+    request_id, future = request
+    try:
+        try:
+            result = await asyncio.wait_for(
+                asyncio.wrap_future(future),
+                timeout=WORKER_CONTEXT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            return {"status": "unavailable"}
+
+        if result.status != "found":
+            return {"status": result.status}
+        if result.message_text is None:
+            return {"status": "unavailable"}
+
+        return {
+            "status": "found",
+            "message_text": result.message_text,
+            "message_id": result.message_id,
+            "date": result.date,
+            "link": _safe_telegram_message_link(result.link, result.message_id),
+        }
+    finally:
+        worker_context_requests.discard(request_id)
+
+
+@app.get("/internal/worker/context-requests", include_in_schema=False)
+def consume_worker_context_requests(
+    limit: int = Query(1, ge=1, le=MAX_PENDING_CONTEXT_REQUESTS),
+):
+    """Worker-only, bounded poll for transient context lookup requests."""
+    return {"requests": worker_context_requests.consume(limit)}
+
+
+@app.post("/internal/worker/context-results", include_in_schema=False)
+def receive_worker_context_result(result: schemas.WorkerContextResult):
+    """Complete only a currently pending correlation; late results are ignored."""
+    accepted = worker_context_requests.complete(result)
+    return {"accepted": accepted}
+
+
 async def event_stream(request: Request):
     queue = event_broker.subscribe()
     try:
@@ -824,7 +1260,11 @@ async def event_stream(request: Request):
                 yield ": ping\n\n"
                 continue
 
-            yield f"data: {message}\n\n"
+            if isinstance(message, tuple):
+                event_name, payload = message
+                yield f"event: {event_name}\ndata: {payload}\n\n"
+            else:
+                yield f"data: {message}\n\n"
     finally:
         event_broker.unsubscribe(queue)
 

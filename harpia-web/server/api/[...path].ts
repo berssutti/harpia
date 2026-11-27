@@ -1,9 +1,11 @@
 const ALLOWED_PATHS: RegExp[] = [
   /^system\/status$/,
+  /^settings\/retention$/,
   /^watchlist$/,
   /^watchlist\/bulk$/,
   /^watchlist\/\d+$/,
   /^groups$/,
+  /^groups\/status$/,
   /^groups\/bulk$/,
   /^groups\/\d+$/,
   /^credentials$/,
@@ -11,6 +13,7 @@ const ALLOWED_PATHS: RegExp[] = [
   /^telegram\/auth-code$/,
   /^telegram\/new-session$/,
   /^feed\/history$/,
+  /^feed\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/context$/,
   /^feed\/stream$/,
 ]
 

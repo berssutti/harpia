@@ -84,6 +84,11 @@ class CredentialsResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class RetentionSettingsUpdate(BaseModel):
+    enabled: bool = True
+    retention_days: int = Field(strict=True, ge=1, le=3650)
+
+
 class TelegramAuthCode(BaseModel):
     code: Optional[str] = Field(default=None, max_length=16)
     password: Optional[str] = Field(default=None, max_length=256)
@@ -139,10 +144,51 @@ class MonitoringConfigWatchlistItem(BaseModel):
 
 
 class MonitoringConfigGroupItem(BaseModel):
+    id: int
     name: str
+    telegram_chat_id: Optional[str] = None
 
 
 class MonitoringConfigResponse(BaseModel):
     watchlist: list[MonitoringConfigWatchlistItem]
     groups: list[MonitoringConfigGroupItem]
     generated_at: datetime
+
+
+SourceHealthStatus = Literal["ready", "unresolved", "access_error", "error"]
+
+
+class SourceHealthReport(BaseModel):
+    group_id: int = Field(strict=True, ge=1)
+    status: SourceHealthStatus
+    detail_code: Optional[str] = Field(default=None, max_length=128)
+
+
+class WorkerSourceHealthReport(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=64)
+    reports: list[SourceHealthReport] = Field(max_length=MAX_BULK_ITEMS)
+
+
+ContextLookupStatus = Literal[
+    "found",
+    "not_a_reply",
+    "unavailable",
+    "worker_offline",
+]
+
+
+class WorkerContextResult(BaseModel):
+    request_id: str = Field(min_length=36, max_length=36)
+    status: Literal["found", "not_a_reply", "unavailable"]
+    message_text: Optional[str] = Field(default=None, max_length=65536)
+    message_id: Optional[str] = Field(default=None, max_length=64)
+    date: Optional[datetime] = None
+    link: Optional[str] = Field(default=None, max_length=2048)
+
+
+class ContextLookupResponse(BaseModel):
+    status: ContextLookupStatus
+    message_text: Optional[str] = None
+    message_id: Optional[str] = None
+    date: Optional[datetime] = None
+    link: Optional[str] = None

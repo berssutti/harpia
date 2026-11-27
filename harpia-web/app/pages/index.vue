@@ -28,8 +28,8 @@
             <span class="metric-label label-caps">Mensagens Analisadas</span>
           </div>
           <div class="metric-card">
-            <span class="metric-value highlight data-mono">{{ alerts.length }}</span>
-            <span class="metric-label label-caps">Hits Encontrados</span>
+            <span class="metric-value highlight data-mono">{{ feedLoading || feedError ? '—' : alerts.length }}</span>
+            <span class="metric-label label-caps">Hits nesta página</span>
           </div>
           <div class="metric-card">
             <span class="metric-value data-mono">{{ monitoredGroups }}</span>
@@ -37,53 +37,95 @@
           </div>
         </div>
 
-        <!-- Feed Filters -->
         <div class="feed-filters">
-          <div class="search-box">
-            <span class="search-icon">🔍</span>
-            <input 
-              type="text" 
-              v-model="searchQuery" 
-              class="filter-input label-caps" 
-              placeholder="Filtrar telemetria por conteúdo ou alvo..."
-            />
-            <button v-if="searchQuery" class="clear-search" @click="searchQuery = ''" type="button">×</button>
+          <div class="feed-filter-grid">
+            <label class="feed-filter-field">
+              <span class="label-caps">Texto</span>
+              <input
+                v-model="searchQuery"
+                type="search"
+                class="form-input"
+                maxlength="200"
+                placeholder="Mensagem, alvo ou grupo"
+              />
+            </label>
+            <label class="feed-filter-field">
+              <span class="label-caps">Tipo</span>
+              <select v-model="selectedType" class="form-input">
+                <option value="all">Todos os tipos</option>
+                <option value="email">E-mail</option>
+                <option value="domain">Domínio</option>
+                <option value="cpf">CPF</option>
+              </select>
+            </label>
+            <label class="feed-filter-field">
+              <span class="label-caps">Alvo</span>
+              <input
+                v-model="targetQuery"
+                type="search"
+                class="form-input"
+                maxlength="320"
+                placeholder="Filtrar pelo alvo"
+              />
+            </label>
+            <label class="feed-filter-field">
+              <span class="label-caps">Grupo ou ID</span>
+              <input
+                v-model="groupQuery"
+                type="search"
+                class="form-input"
+                maxlength="255"
+                placeholder="Nome do grupo ou ID do chat"
+              />
+            </label>
+            <label class="feed-filter-field">
+              <span class="label-caps">De</span>
+              <input
+                v-model="startDate"
+                type="date"
+                class="form-input"
+                :max="endDate || undefined"
+              />
+            </label>
+            <label class="feed-filter-field">
+              <span class="label-caps">Até</span>
+              <input
+                v-model="endDate"
+                type="date"
+                class="form-input"
+                :min="startDate || undefined"
+              />
+            </label>
           </div>
-          <div class="filter-chips">
-            <button 
+          <div class="feed-filter-summary">
+            <span class="data-mono">
+              Página {{ currentPage + 1 }} ·
+              <template v-if="feedLoading">carregando resultados</template>
+              <template v-else-if="feedError">resultados indisponíveis</template>
+              <template v-else>{{ alerts.length }} {{ alerts.length === 1 ? 'alerta' : 'alertas' }} nesta página</template>.
+              O total global não é informado.
+            </span>
+            <button
               type="button"
-              :class="['chip-btn', { active: selectedType === 'all' }]"
-              @click="selectedType = 'all'"
+              class="btn btn-secondary"
+              :disabled="!hasFeedFilters"
+              @click="clearFeedFilters"
             >
-              Todos <span class="count-badge">{{ alerts.length }}</span>
-            </button>
-            <button 
-              type="button"
-              :class="['chip-btn', { active: selectedType === 'email' }]"
-              @click="selectedType = 'email'"
-            >
-              E-mail <span class="count-badge">{{ getAlertCountByType('email') }}</span>
-            </button>
-            <button 
-              type="button"
-              :class="['chip-btn', { active: selectedType === 'domain' }]"
-              @click="selectedType = 'domain'"
-            >
-              Domínio <span class="count-badge">{{ getAlertCountByType('domain') }}</span>
-            </button>
-            <button 
-              type="button"
-              :class="['chip-btn', { active: selectedType === 'cpf' }]"
-              @click="selectedType = 'cpf'"
-            >
-              CPF <span class="count-badge">{{ getAlertCountByType('cpf') }}</span>
+              Limpar filtros
             </button>
           </div>
         </div>
 
         <div class="card feed-container">
-          <div class="feed">
-            <div class="alert-item" v-for="alert in filteredAlerts" :key="alert.id">
+          <div v-if="feedLoading" class="feed-message data-mono" role="status" aria-live="polite">
+            Carregando alertas…
+          </div>
+          <div v-else-if="feedError" class="feed-message feed-error" role="alert">
+            <p>{{ feedError }}</p>
+            <button type="button" class="btn btn-secondary" @click="retryFeed">Tentar novamente</button>
+          </div>
+          <div v-else class="feed">
+            <div class="alert-item" v-for="alert in alerts" :key="alert.id">
               <div class="alert-header">
                 <div class="alert-meta">
                   <span :class="['tag', `tag-${alert.target_type}`]">{{ alert.target_value }}</span>
@@ -109,16 +151,43 @@
               </div>
             </div>
 
-            <div v-if="alerts.length === 0" class="empty-state">
-              <span class="icon">📡</span>
-              <h3>RADAR LIMPO</h3>
-              <p class="data-mono">AGUARDANDO INTERCEPTAÇÕES...</p>
-            </div>
-            <div v-else-if="filteredAlerts.length === 0" class="empty-state">
+            <div v-if="alerts.length === 0 && hasFeedFilters" class="empty-state">
               <span class="icon">🔍</span>
-              <h3>FILTRO SEM HITS</h3>
-              <p class="data-mono">NENHUM ALERTA CORRESPONDE AOS CRITÉRIOS.</p>
+              <h3>NENHUM RESULTADO</h3>
+              <p class="data-mono">NENHUM ALERTA CORRESPONDE AOS FILTROS NESTA PÁGINA.</p>
             </div>
+            <div v-else-if="alerts.length === 0" class="empty-state">
+              <span class="icon">📡</span>
+              <h3>{{ currentPage > 0 ? 'FIM DOS RESULTADOS' : 'RADAR LIMPO' }}</h3>
+              <p class="data-mono">
+                {{ currentPage > 0 ? 'NÃO HÁ ALERTAS NESTA PÁGINA.' : 'NENHUM ALERTA ENCONTRADO.' }}
+              </p>
+            </div>
+          </div>
+          <div class="feed-pagination" aria-label="Paginação do feed">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              :disabled="feedLoading || currentPage === 0"
+              @click="previousFeedPage"
+            >
+              ← Anterior
+            </button>
+            <span class="data-mono">
+              Página {{ currentPage + 1 }}
+              <template v-if="feedLoading">· carregando</template>
+              <template v-else-if="feedError">· não carregada</template>
+              <template v-else-if="hasNextPage">· há mais resultados</template>
+              <template v-else>· fim dos resultados</template>
+            </span>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              :disabled="feedLoading || !hasNextPage"
+              @click="nextFeedPage"
+            >
+              Próxima →
+            </button>
           </div>
         </div>
       </div>
@@ -230,11 +299,30 @@
 
           <!-- Monitored Groups Tab Content -->
           <div v-else-if="watchlistSubTab === 'groups'" class="card table-container">
+            <div class="source-health-summary">
+              <p class="source-health-explainer data-mono">
+                “Pronta” significa identificada, acessível e preparada para monitoramento; não indica atividade recente.
+                “Sem confirmação” pode significar ausência de relatório ou worker sem heartbeat recente — não é, por si só, uma falha.
+              </p>
+              <p v-if="sourceHealthLoading && !sourceHealthLoaded" class="source-health-refreshing data-mono" role="status" aria-live="polite">
+                Carregando saúde das fontes…
+              </p>
+              <p v-if="sourceHealthRefreshing && sourceHealthLoaded" class="source-health-refreshing data-mono" role="status" aria-live="polite">
+                Atualizando saúde das fontes…
+              </p>
+              <div v-if="sourceHealthError" class="source-health-error" role="alert">
+                <span>{{ sourceHealthError }}</span>
+                <button type="button" class="btn btn-secondary" @click="loadGroupsStatus">
+                  Tentar novamente
+                </button>
+              </div>
+            </div>
             <table class="target-table">
               <thead>
                 <tr class="label-caps">
                   <th>Grupo/Canal</th>
                   <th>Telegram Chat ID</th>
+                  <th>Saúde da fonte</th>
                   <th>Ações</th>
                 </tr>
               </thead>
@@ -242,6 +330,31 @@
                 <tr v-for="group in groups" :key="group.id">
                   <td class="data-mono">{{ group.name }}</td>
                   <td class="data-mono text-muted">{{ group.telegram_chat_id || '-' }}</td>
+                  <td>
+                    <span
+                      v-if="sourceHealthLoading && !sourceHealthLoaded"
+                      class="source-health-badge source-health-pending"
+                    >
+                      <span class="dot" aria-hidden="true"></span>
+                      Carregando…
+                    </span>
+                    <span
+                      v-else-if="sourceHealthError"
+                      class="source-health-badge source-health-error-badge"
+                      :title="sourceHealthError"
+                    >
+                      <span class="dot" aria-hidden="true"></span>
+                      Indisponível
+                    </span>
+                    <span
+                      v-else
+                      :class="['source-health-badge', `source-health-${sourceHealthInfo(group.id).status}`]"
+                      :title="sourceHealthInfo(group.id).description"
+                    >
+                      <span class="dot" aria-hidden="true"></span>
+                      {{ sourceHealthInfo(group.id).label }}
+                    </span>
+                  </td>
                   <td class="actions">
                     <button class="btn-icon text-danger data-mono" @click="removeGroup(group.id)">[X]</button>
                   </td>
@@ -296,14 +409,37 @@
         <h3 class="modal-title label-caps">Novo Grupo</h3>
         <form @submit.prevent="addGroup">
           <div class="form-group">
-            <label class="form-label">Nome do Canal/Grupo ou Chat ID</label>
+            <label class="form-label">Nome do Canal/Grupo (nome ou @username)</label>
             <input 
               type="text" 
               v-model="newGroupName" 
               class="form-input" 
-              placeholder="@nomedogrupo ou Chat ID"
+              placeholder="@nomedogrupo"
               required
             />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="new-group-chat-id">Telegram Chat ID (opcional)</label>
+            <input
+              id="new-group-chat-id"
+              v-model="newGroupChatId"
+              type="text"
+              class="form-input"
+              placeholder="-1001234567890"
+              maxlength="64"
+              :aria-describedby="groupChatIdError
+                ? 'new-group-chat-id-help new-group-chat-id-error'
+                : 'new-group-chat-id-help'"
+              :aria-invalid="Boolean(groupChatIdError)"
+              @input="groupChatIdError = ''"
+            />
+            <p id="new-group-chat-id-help" class="group-chat-id-help">
+              Informe o ID numérico do chat, incluindo o sinal de menos quando houver (ex.: -1001234567890).
+              Quando informado, o ID é usado como identificador autoritativo; não haverá fallback pelo nome.
+            </p>
+            <p v-if="groupChatIdError" id="new-group-chat-id-error" class="group-chat-id-error" role="alert">
+              {{ groupChatIdError }}
+            </p>
           </div>
           <div class="form-actions">
             <button type="submit" class="btn btn-primary">Salvar</button>
@@ -345,6 +481,57 @@
           </div>
         </div>
 
+        <section class="replied-message" aria-labelledby="replied-message-title">
+          <div class="replied-message-header">
+            <span id="replied-message-title" class="meta-label label-caps">Mensagem respondida</span>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              :disabled="replyContext.status === 'loading'"
+              @click="fetchRepliedMessage"
+            >
+              {{ replyContext.status === 'found' ? 'Buscar novamente' : 'Buscar mensagem respondida' }}
+            </button>
+          </div>
+
+          <p v-if="replyContext.status === 'idle'" class="reply-context-feedback data-mono">
+            Busca sob demanda. A mensagem relacionada não é persistida.
+          </p>
+          <p v-else-if="replyContext.status === 'loading'" class="reply-context-feedback data-mono" role="status" aria-live="polite">
+            Buscando mensagem respondida…
+          </p>
+          <div v-else-if="replyContext.status === 'found'" class="reply-context-result">
+            <div v-if="replyContext.date || replyContext.message_id != null" class="reply-context-meta data-mono">
+              <span v-if="replyContext.date">{{ replyContext.date }}</span>
+              <span v-if="replyContext.message_id != null">Mensagem {{ replyContext.message_id }}</span>
+            </div>
+            <div class="message-content-wrapper reply-message-wrapper">
+              <pre class="message-pre"><code>{{ replyContext.message_text }}</code></pre>
+            </div>
+            <a
+              v-if="safeReplyContextLink"
+              class="reply-context-link data-mono"
+              :href="safeReplyContextLink"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Abrir mensagem no Telegram
+            </a>
+          </div>
+          <p v-else-if="replyContext.status === 'not_a_reply'" class="reply-context-feedback data-mono">
+            Este alerta não é uma resposta a outra mensagem.
+          </p>
+          <p v-else-if="replyContext.status === 'worker_offline'" class="reply-context-feedback reply-context-error data-mono" role="status">
+            O worker está offline. Não foi possível buscar a mensagem respondida.
+          </p>
+          <p v-else-if="replyContext.status === 'unavailable'" class="reply-context-feedback reply-context-error data-mono" role="status">
+            A mensagem respondida está indisponível ou não pôde ser recuperada.
+          </p>
+          <p v-else class="reply-context-feedback reply-context-error data-mono" role="alert">
+            Não foi possível buscar a mensagem respondida. Tente novamente.
+          </p>
+        </section>
+
         <div class="form-actions">
           <button type="button" class="btn btn-secondary" @click="copyAlertText">
             {{ copySuccess ? 'Copiado!' : 'Copiar Mensagem' }}
@@ -357,7 +544,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
 
 const config = useRuntimeConfig()
 
@@ -373,40 +560,256 @@ let eventSource = null
 // Feed Filters state
 const searchQuery = ref('')
 const selectedType = ref('all')
+const targetQuery = ref('')
+const groupQuery = ref('')
+const startDate = ref('')
+const endDate = ref('')
+const currentPage = ref(0)
+const hasNextPage = ref(false)
+const feedLoading = ref(true)
+const feedError = ref('')
+const pageSize = 50
+let feedRequestVersion = 0
+let feedLoadTimer = null
+let feedPageResetPending = false
 
 // Context Modal state
 const showContextModal = ref(false)
 const selectedAlert = ref(null)
 const copySuccess = ref(false)
+const replyContext = ref({ status: 'idle' })
+const safeReplyContextLink = computed(() => {
+  if (typeof replyContext.value.link !== 'string') return ''
+  try {
+    const url = new URL(replyContext.value.link)
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : ''
+  } catch {
+    return ''
+  }
+})
+let replyContextRequestVersion = 0
 
-const getAlertCountByType = (type) => {
-  return alerts.value.filter(alert => alert.target_type === type).length
+const hasFeedFilters = computed(() => Boolean(
+  searchQuery.value.trim() ||
+  selectedType.value !== 'all' ||
+  targetQuery.value.trim() ||
+  groupQuery.value.trim() ||
+  startDate.value ||
+  endDate.value
+))
+
+const invalidDateRange = computed(() => Boolean(
+  startDate.value && endDate.value && startDate.value > endDate.value
+))
+
+const dateBoundaryToIso = (dateValue, endOfDay = false) => {
+  const [year, month, day] = dateValue.split('-').map(Number)
+  const date = endOfDay
+    ? new Date(year, month - 1, day, 23, 59, 59, 999)
+    : new Date(year, month - 1, day, 0, 0, 0, 0)
+  return date.toISOString()
 }
 
-const filteredAlerts = computed(() => {
-  return alerts.value.filter(alert => {
-    const q = searchQuery.value.trim().toLowerCase()
-    const matchesSearch = !q || 
-      (alert.message_text && alert.message_text.toLowerCase().includes(q)) ||
-      (alert.target_value && alert.target_value.toLowerCase().includes(q)) ||
-      (alert.telegram_group_name && alert.telegram_group_name.toLowerCase().includes(q))
-      
-    const matchesType = selectedType.value === 'all' || alert.target_type === selectedType.value
-    
-    return matchesSearch && matchesType
-  })
-})
+const buildFeedQuery = () => {
+  const query = {
+    limit: pageSize + 1,
+    skip: currentPage.value * pageSize
+  }
+  const q = searchQuery.value.trim()
+  const target = targetQuery.value.trim()
+  const group = groupQuery.value.trim()
+
+  if (q) query.q = q
+  if (selectedType.value !== 'all') query.target_type = selectedType.value
+  if (target) query.target = target
+  if (group) query.group = group
+  if (startDate.value) query.start = dateBoundaryToIso(startDate.value)
+  if (endDate.value) query.end = dateBoundaryToIso(endDate.value, true)
+
+  return query
+}
+
+const loadFeedHistory = async (requestVersion, preserveResults = false) => {
+  if (requestVersion !== feedRequestVersion) return
+
+  feedLoading.value = true
+  feedError.value = ''
+  if (!preserveResults) {
+    alerts.value = []
+    hasNextPage.value = false
+  }
+
+  try {
+    const history = await $fetch(`${config.public.apiBase}/feed/history`, {
+      query: buildFeedQuery()
+    })
+    if (requestVersion !== feedRequestVersion) return
+
+    const results = Array.isArray(history) ? history : []
+    hasNextPage.value = results.length > pageSize
+    alerts.value = results.slice(0, pageSize)
+  } catch (error) {
+    if (requestVersion !== feedRequestVersion) return
+    console.error('Error loading feed history:', error)
+    feedError.value = 'Não foi possível carregar os alertas. Verifique a conexão e tente novamente.'
+    alerts.value = []
+    hasNextPage.value = false
+  } finally {
+    if (requestVersion === feedRequestVersion) {
+      feedLoading.value = false
+    }
+  }
+}
+
+const scheduleFeedLoad = ({ delay = 350, preserveResults = false } = {}) => {
+  if (feedLoadTimer) {
+    clearTimeout(feedLoadTimer)
+    feedLoadTimer = null
+  }
+
+  const requestVersion = ++feedRequestVersion
+  feedError.value = ''
+  if (!preserveResults) {
+    alerts.value = []
+    hasNextPage.value = false
+  }
+
+  if (invalidDateRange.value) {
+    feedLoading.value = false
+    feedError.value = 'A data inicial deve ser anterior ou igual à data final.'
+    return
+  }
+
+  feedLoading.value = true
+  feedLoadTimer = setTimeout(() => {
+    feedLoadTimer = null
+    loadFeedHistory(requestVersion, preserveResults)
+  }, delay)
+}
+
+watch(
+  () => [
+    searchQuery.value,
+    selectedType.value,
+    targetQuery.value,
+    groupQuery.value,
+    startDate.value,
+    endDate.value,
+    currentPage.value
+  ],
+  (values, previousValues) => {
+    const filtersChanged = values.slice(0, 6).some((value, index) => value !== previousValues[index])
+    if (filtersChanged && currentPage.value !== 0) {
+      feedPageResetPending = true
+      currentPage.value = 0
+      scheduleFeedLoad({ delay: 350 })
+      return
+    }
+    if (feedPageResetPending && currentPage.value === 0) {
+      feedPageResetPending = false
+      return
+    }
+    scheduleFeedLoad({ delay: filtersChanged ? 350 : 0 })
+  }
+)
+
+const clearFeedFilters = () => {
+  searchQuery.value = ''
+  selectedType.value = 'all'
+  targetQuery.value = ''
+  groupQuery.value = ''
+  startDate.value = ''
+  endDate.value = ''
+}
+
+const previousFeedPage = () => {
+  if (currentPage.value > 0) currentPage.value -= 1
+}
+
+const nextFeedPage = () => {
+  if (hasNextPage.value) currentPage.value += 1
+}
+
+const retryFeed = () => scheduleFeedLoad({ delay: 0 })
+
+const handleFeedEvent = (event) => {
+  try {
+    const data = JSON.parse(event.data)
+
+    if (data.analyzed_messages !== undefined) {
+      analyzedMessages.value = data.analyzed_messages
+    } else {
+      // Refresh from the server instead of inserting SSE data: server-side
+      // filters and the current page remain authoritative, without duplicates.
+      scheduleFeedLoad({ delay: 250, preserveResults: true })
+    }
+  } catch (error) {
+    console.error('Error parsing feed event:', error)
+  }
+}
 
 const openContextModal = (alert) => {
+  replyContextRequestVersion += 1
   selectedAlert.value = alert
   showContextModal.value = true
   copySuccess.value = false
+  replyContext.value = { status: 'idle' }
 }
 
 const closeContextModal = () => {
+  replyContextRequestVersion += 1
   showContextModal.value = false
   selectedAlert.value = null
   copySuccess.value = false
+  replyContext.value = { status: 'idle' }
+}
+
+const fetchRepliedMessage = async () => {
+  if (!selectedAlert.value || replyContext.value.status === 'loading') return
+
+  const alertId = selectedAlert.value.id
+  const requestVersion = ++replyContextRequestVersion
+  const isCurrentRequest = () => (
+    requestVersion === replyContextRequestVersion &&
+    showContextModal.value &&
+    selectedAlert.value?.id === alertId
+  )
+
+  if (alertId == null) {
+    replyContext.value = { status: 'error' }
+    return
+  }
+
+  replyContext.value = { status: 'loading' }
+  try {
+    const result = await $fetch(
+      `${config.public.apiBase}/feed/${encodeURIComponent(String(alertId))}/context`,
+      { method: 'POST' }
+    )
+    if (!isCurrentRequest()) return
+
+    if (result?.status === 'found') {
+      replyContext.value = {
+        status: 'found',
+        message_text: result.message_text == null ? '' : String(result.message_text),
+        message_id: result.message_id,
+        date: result.date == null ? '' : String(result.date),
+        link: result.link
+      }
+    } else if (result?.status === 'not_a_reply' || result?.status === 'worker_offline' || result?.status === 'unavailable') {
+      replyContext.value = { status: result.status }
+    } else {
+      replyContext.value = { status: 'unavailable' }
+    }
+  } catch (error) {
+    if (!isCurrentRequest()) return
+    const status = error?.data?.status
+    replyContext.value = {
+      status: status === 'worker_offline' || status === 'unavailable' || status === 'not_a_reply'
+        ? status
+        : 'error'
+    }
+  }
 }
 
 const copyAlertText = async () => {
@@ -436,7 +839,16 @@ const watchlistSubTab = ref('targets')
 // Groups management state
 const showAddGroupModal = ref(false)
 const newGroupName = ref('')
+const newGroupChatId = ref('')
+const groupChatIdError = ref('')
 const groups = ref([])
+const sourceHealthByGroupId = ref({})
+const sourceHealthLoading = ref(true)
+const sourceHealthRefreshing = ref(false)
+const sourceHealthLoaded = ref(false)
+const sourceHealthError = ref('')
+let sourceHealthRequestVersion = 0
+let sourceHealthTimer = null
 
 // Bulk import state
 const targetFileInput = ref(null)
@@ -444,44 +856,36 @@ const groupFileInput = ref(null)
 const importFeedback = ref(null)
 
 onMounted(async () => {
-  // Load dashboard status, groups, feed history, and watchlist targets
+  // Subscribe before any awaited request so alerts arriving during the initial
+  // page load are either delivered live or included in the post-connect refresh.
+  eventSource = new EventSource(`${config.public.apiBase}/feed/stream`)
+  eventSource.onmessage = handleFeedEvent
+  eventSource.onopen = () => scheduleFeedLoad({ delay: 0, preserveResults: true })
+  eventSource.addEventListener('feed-reset', () => scheduleFeedLoad({ delay: 0 }))
+
   try {
     const status = await $fetch(`${config.public.apiBase}/system/status`)
     if (status && status.stats) {
       analyzedMessages.value = status.stats.analyzed_messages || 0
     }
-
-    await loadGroups()
-    
-    const history = await $fetch(`${config.public.apiBase}/feed/history`)
-    if (history && history.length > 0) {
-      alerts.value = history
-    }
-  } catch(e) {
-    console.error("Error loading metrics/feed:", e)
+  } catch (error) {
+    console.error('Error loading dashboard status:', error)
   }
 
+  await Promise.all([
+    loadGroups(),
+    loadGroupsStatus(),
+    loadFeedHistory(++feedRequestVersion)
+  ])
   await loadWatchlist()
-
-  // Connect to SSE stream
-  eventSource = new EventSource(`${config.public.apiBase}/feed/stream`)
-  
-  eventSource.onmessage = (event) => {
-    try {
-      const data = JSON.parse(event.data)
-      
-      if (data.analyzed_messages !== undefined) {
-        analyzedMessages.value = data.analyzed_messages
-      } else {
-        alerts.value.unshift(data)
-      }
-    } catch(e) {
-      console.error("Error parsing feed event:", e)
-    }
-  }
+  sourceHealthTimer = setInterval(loadGroupsStatus, 10_000)
 })
 
 onUnmounted(() => {
+  feedRequestVersion += 1
+  sourceHealthRequestVersion += 1
+  if (feedLoadTimer) clearTimeout(feedLoadTimer)
+  if (sourceHealthTimer) clearInterval(sourceHealthTimer)
   if (eventSource) {
     eventSource.close()
   }
@@ -539,6 +943,85 @@ const loadGroups = async () => {
   }
 }
 
+const sourceHealthInfo = (groupId) => {
+  const report = sourceHealthByGroupId.value[String(groupId)]
+  const status = report?.status || 'unknown'
+  const statuses = {
+    ready: {
+      status: 'ready',
+      label: 'Pronta',
+      description: 'Fonte identificada, acessível e pronta para monitoramento. Este estado não indica atividade recente.'
+    },
+    unknown: {
+      status: 'unknown',
+      label: 'Sem confirmação',
+      description: 'Sem relatório atual da fonte ou worker sem heartbeat recente. Isso não significa falha nem ausência de atividade.'
+    },
+    access_error: {
+      status: 'access-error',
+      label: 'Sem acesso',
+      description: 'O worker não confirmou acesso ativo a esta fonte. Verifique se a conta do Telegram participa do grupo/canal.'
+    },
+    unresolved: {
+      status: 'unresolved',
+      label: 'Não identificada',
+      description: 'O worker não conseguiu identificar esta fonte no Telegram. Confira o nome ou Chat ID configurado.'
+    },
+    error: {
+      status: 'error',
+      label: 'Falha ao verificar',
+      description: 'O worker encontrou um erro ao verificar esta fonte.'
+    }
+  }
+  const result = statuses[status] || statuses.unknown
+  if (
+    status === 'error'
+    && typeof report?.detail_code === 'string'
+    && report.detail_code.startsWith('transient_')
+  ) {
+    return {
+      ...result,
+      description: 'Falha temporária na verificação. O último ID confirmado continua monitorado enquanto o worker tenta novamente.'
+    }
+  }
+  return result
+}
+
+const loadGroupsStatus = async () => {
+  const requestVersion = ++sourceHealthRequestVersion
+  sourceHealthRefreshing.value = true
+  if (!sourceHealthLoaded.value) sourceHealthLoading.value = true
+
+  try {
+    const result = await $fetch(`${config.public.apiBase}/groups/status`)
+    if (requestVersion !== sourceHealthRequestVersion) return
+    if (!Array.isArray(result?.sources)) {
+      throw new Error('Resposta inválida ao carregar a saúde das fontes.')
+    }
+
+    sourceHealthByGroupId.value = Object.fromEntries(
+      result.sources
+        .filter(source => source?.id != null)
+        .map(source => [String(source.id), {
+          status: source.status,
+          detail_code: source.detail_code
+        }])
+    )
+    sourceHealthLoaded.value = true
+    sourceHealthError.value = ''
+  } catch (error) {
+    if (requestVersion !== sourceHealthRequestVersion) return
+    console.error('Failed to load group source health', error)
+    sourceHealthByGroupId.value = {}
+    sourceHealthError.value = 'Não foi possível carregar a saúde das fontes.'
+  } finally {
+    if (requestVersion === sourceHealthRequestVersion) {
+      sourceHealthLoading.value = false
+      sourceHealthRefreshing.value = false
+    }
+  }
+}
+
 const getPlaceholder = () => {
   if (newTarget.value.type === 'email') return 'exemplo@empresa.com.br'
   if (newTarget.value.type === 'domain') return 'empresa.com.br'
@@ -577,16 +1060,28 @@ const removeTarget = async (id) => {
 }
 
 const addGroup = async () => {
-  if (!newGroupName.value) return
+  const telegramChatId = newGroupChatId.value.trim()
+  if (telegramChatId && !/^-?\d+$/.test(telegramChatId)) {
+    groupChatIdError.value = 'Informe um Chat ID numérico válido, como -1001234567890, ou deixe o campo vazio.'
+    return
+  }
+
+  if (!newGroupName.value.trim()) return
   try {
     const created = await $fetch(`${config.public.apiBase}/groups/`, {
       method: 'POST',
-      body: { name: newGroupName.value }
+      body: {
+        name: newGroupName.value,
+        telegram_chat_id: telegramChatId || null
+      }
     })
     groups.value.push(created)
     monitoredGroups.value = groups.value.length
     newGroupName.value = ''
+    newGroupChatId.value = ''
+    groupChatIdError.value = ''
     showAddGroupModal.value = false
+    await loadGroupsStatus()
   } catch (e) {
     console.error('Failed to add group', e)
     alert(e.data?.detail || 'Erro ao adicionar grupo')
@@ -600,6 +1095,7 @@ const removeGroup = async (id) => {
     })
     groups.value = groups.value.filter(g => g.id !== id)
     monitoredGroups.value = groups.value.length
+    await loadGroupsStatus()
   } catch (e) {
     console.error('Failed to delete group', e)
     alert('Erro ao deletar grupo')
@@ -722,6 +1218,7 @@ const handleGroupFile = async (event) => {
     })
 
     await loadGroups()
+    await loadGroupsStatus()
     importFeedback.value = {
       type: result.invalid_count ? 'warning' : 'success',
       message: buildImportSummary('grupo', result)
@@ -811,95 +1308,55 @@ const handleGroupFile = async (event) => {
 .feed-filters {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
   margin-bottom: 16px;
   background-color: var(--surface-1);
   border: 1px solid var(--border-color);
   padding: 16px;
 }
 
-.search-box {
+.feed-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.feed-filter-field {
   display: flex;
-  align-items: center;
-  background-color: var(--bg-color);
-  border: 1px solid var(--border-color);
-  padding: 0 12px;
-  position: relative;
-}
-
-.search-icon {
-  color: var(--text-muted);
-  font-size: var(--fs-body);
-  margin-right: 8px;
-}
-
-.filter-input {
-  flex: 1;
-  background: transparent;
-  border: none;
-  color: var(--text-main);
-  font-family: var(--font-mono);
-  font-size: var(--fs-control);
-  padding: 10px 0;
-  outline: none;
-}
-
-.clear-search {
-  background: transparent;
-  border: none;
-  color: var(--text-muted);
-  font-size: 18px;
-  cursor: pointer;
-  padding: 0 4px;
-}
-
-.clear-search:hover {
-  color: var(--primary);
-}
-
-.filter-chips {
-  display: flex;
+  flex-direction: column;
   gap: 8px;
-  flex-wrap: wrap;
+  min-width: 0;
+  color: var(--text-muted);
 }
 
-.chip-btn {
-  background-color: var(--bg-color);
-  border: 1px solid var(--border-color);
-  color: var(--text-muted);
-  padding: 6px 12px;
-  font-family: var(--font-sans);
+.feed-filter-field .form-input {
+  min-width: 0;
+  padding: 9px 10px;
   font-size: var(--fs-label);
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.2s;
+}
+
+.feed-filter-summary {
   display: flex;
+  justify-content: space-between;
   align-items: center;
-  gap: 6px;
-}
-
-.chip-btn:hover {
-  border-color: var(--primary);
-  color: var(--primary);
-}
-
-.chip-btn.active {
-  border-color: var(--primary);
-  color: var(--primary);
-  background-color: rgba(255, 184, 0, 0.05);
-}
-
-.count-badge {
-  background-color: var(--surface-2);
+  gap: 12px;
   color: var(--text-muted);
-  padding: 2px 6px;
-  font-size: var(--fs-label);
-  font-family: var(--font-mono);
 }
 
-.chip-btn.active .count-badge {
-  background-color: var(--primary);
-  color: var(--on-primary);
+.feed-filter-summary .data-mono {
+  font-size: var(--fs-label);
+  line-height: 1.4;
+}
+
+.feed-filter-summary .btn {
+  flex: 0 0 auto;
+  font-size: var(--fs-label);
+}
+
+.feed-filter-summary .btn:disabled,
+.feed-pagination .btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 
 .feed-container {
@@ -918,6 +1375,47 @@ const handleGroupFile = async (event) => {
   overflow-y: auto;
   min-height: 0;
   padding-right: 4px;
+}
+
+.feed-message {
+  flex: 1;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.feed-error {
+  color: var(--danger);
+}
+
+.feed-error p {
+  margin: 0;
+}
+
+.feed-pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border-color);
+  background-color: var(--surface-1);
+}
+
+.feed-pagination .data-mono {
+  color: var(--text-muted);
+  font-size: var(--fs-label);
+  text-align: center;
+}
+
+.feed-pagination .btn {
+  font-size: var(--fs-label);
 }
 
 .alert-item {
@@ -1135,6 +1633,88 @@ const handleGroupFile = async (event) => {
   gap: 8px;
 }
 
+.source-health-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.group-chat-id-help,
+.group-chat-id-error {
+  margin: 8px 0 0;
+  font-size: var(--fs-label);
+  line-height: 1.5;
+}
+
+.group-chat-id-help {
+  color: var(--text-muted);
+}
+
+.group-chat-id-error {
+  color: var(--danger);
+}
+
+.source-health-explainer,
+.source-health-refreshing {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-label);
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.source-health-refreshing {
+  color: var(--primary);
+}
+
+.source-health-error {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  font-size: var(--fs-label);
+}
+
+.source-health-error .btn {
+  flex: 0 0 auto;
+  font-size: var(--fs-label);
+}
+
+.source-health-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: var(--fs-label);
+}
+
+.source-health-badge .dot {
+  flex: 0 0 6px;
+  background-color: currentColor;
+}
+
+.source-health-ready {
+  color: var(--success);
+}
+
+.source-health-access-error,
+.source-health-error-badge {
+  color: var(--danger);
+}
+
+.source-health-unresolved {
+  color: var(--warning);
+}
+
+.source-health-pending {
+  color: var(--text-muted);
+}
+
 .dot {
   width: 6px;
   height: 6px;
@@ -1172,6 +1752,7 @@ const handleGroupFile = async (event) => {
   display: flex;
   flex-direction: column;
   max-height: 85vh;
+  overflow-y: auto;
 }
 
 .context-modal .modal-header {
@@ -1258,5 +1839,98 @@ const handleGroupFile = async (event) => {
 
 .message-pre code {
   font-family: inherit;
+}
+
+.replied-message {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  margin-bottom: 4px;
+  border: 1px solid var(--border-color);
+  background-color: var(--surface-1);
+}
+
+.replied-message-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.replied-message-header .btn {
+  flex: 0 0 auto;
+  font-size: var(--fs-label);
+}
+
+.replied-message-header .btn:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.reply-context-feedback {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-label);
+  line-height: 1.5;
+}
+
+.reply-context-error {
+  color: var(--danger);
+}
+
+.reply-context-result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.reply-context-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: var(--text-muted);
+  font-size: var(--fs-label);
+}
+
+.reply-message-wrapper {
+  flex: initial;
+  min-height: 80px;
+  max-height: 220px;
+}
+
+.reply-context-link {
+  align-self: flex-start;
+  color: var(--primary);
+  font-size: var(--fs-label);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+@media (max-width: 900px) {
+  .feed-filter-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .feed-filter-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .feed-filter-summary,
+  .feed-pagination {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .feed-pagination .data-mono {
+    order: -1;
+  }
+
+  .replied-message-header {
+    align-items: stretch;
+    flex-direction: column;
+  }
 }
 </style>

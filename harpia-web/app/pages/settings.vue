@@ -136,6 +136,80 @@
           </div>
         </form>
       </div>
+
+      <div class="card settings-section full-width retention-card">
+        <div class="section-header">
+          <div>
+            <h2 class="label-caps section-title">Retenção dos alertas</h2>
+            <p class="section-subtitle text-muted">
+              Defina por quanto tempo os alertas ficam disponíveis no feed.
+            </p>
+          </div>
+        </div>
+
+        <form class="retention-form" @submit.prevent="saveRetention">
+          <div class="retention-control">
+            <div class="form-group">
+              <label class="retention-toggle">
+                <input
+                  v-model="retentionEnabled"
+                  type="checkbox"
+                  :disabled="!retentionLoaded || savingRetention"
+                />
+                <span class="form-label">Ativar retenção automática</span>
+              </label>
+              <p class="field-hint">
+                Desativada, a retenção não exclui alertas e o histórico é mantido indefinidamente.
+              </p>
+              <label class="form-label" for="retention-days">Prazo de retenção</label>
+              <div class="retention-input-row">
+                <input
+                  id="retention-days"
+                  v-model.number="retentionDays"
+                  class="form-input data-mono retention-input"
+                  type="number"
+                  min="1"
+                  max="3650"
+                  step="1"
+                  required
+                  :disabled="!retentionLoaded || savingRetention || !retentionEnabled"
+                  aria-describedby="retention-hint"
+                />
+                <span class="text-muted">dias</span>
+              </div>
+              <p id="retention-hint" class="field-hint">
+                A contagem começa em <code>received_at</code> — quando o Harpia recebeu o alerta, não quando a mensagem foi publicada no Telegram.
+                Ao ativar pela primeira vez, o prazo sugerido é de 30 dias.
+              </p>
+            </div>
+
+            <div
+              v-if="willDeleteExpiredAlerts"
+              class="retention-warning"
+              role="alert"
+            >
+              Ativar ou reduzir o prazo excluirá permanentemente alertas recebidos antes do novo limite.
+              Essa remoção acontece ao salvar e não pode ser desfeita.
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button
+              type="submit"
+              class="btn btn-primary"
+              :disabled="!retentionLoaded || savingRetention"
+            >
+              {{ savingRetention ? 'Salvando...' : 'Salvar retenção' }}
+            </button>
+            <span v-if="retentionSaved" class="form-message success" role="status">
+              {{ retentionSaved }}
+            </span>
+            <span v-if="retentionError" class="form-message error" role="alert">
+              {{ retentionError }}
+            </span>
+          </div>
+        </form>
+      </div>
     </div>
 
     <!-- Reset Telegram Session Confirmation Modal -->
@@ -214,6 +288,14 @@ const hasApiHash = ref(false)
 const statusError = ref(false)
 const savingCredentials = ref(false)
 const credentialsError = ref('')
+const retentionDays = ref(30)
+const savedRetentionDays = ref(null)
+const retentionEnabled = ref(false)
+const savedRetentionEnabled = ref(false)
+const retentionLoaded = ref(false)
+const savingRetention = ref(false)
+const retentionSaved = ref('')
+const retentionError = ref('')
 
 const credentials = ref({
   apiId: '',
@@ -231,6 +313,15 @@ const authMode = computed(() => {
   if (status === 'waiting_for_password') return 'password'
   return null
 })
+
+const willDeleteExpiredAlerts = computed(() =>
+  retentionEnabled.value
+  && (
+    !savedRetentionEnabled.value
+    || savedRetentionDays.value === null
+    || retentionDays.value < savedRetentionDays.value
+  )
+)
 
 const authDescription = computed(() =>
   authMode.value === 'password'
@@ -341,6 +432,7 @@ watch(authMode, (mode) => {
 onMounted(async () => {
   await loadCredentials()
   await loadSystemStatus()
+  await loadRetention()
 
   // Refresh system status every 10 seconds
   statusInterval = setInterval(loadSystemStatus, 10000)
@@ -385,6 +477,67 @@ const loadSystemStatus = async () => {
   } catch (e) {
     console.error('Failed to load system status', e)
     statusError.value = true
+  }
+}
+
+const loadRetention = async () => {
+  try {
+    const data = await $fetch(`${config.public.apiBase}/settings/retention`)
+    retentionDays.value = data.retention_days
+    retentionEnabled.value = Boolean(data.enabled)
+    savedRetentionEnabled.value = retentionEnabled.value
+    savedRetentionDays.value = retentionEnabled.value ? data.retention_days : null
+    retentionLoaded.value = true
+    retentionError.value = ''
+  } catch (e) {
+    console.error('Failed to load alert retention settings', e)
+    retentionError.value = 'Não foi possível carregar a retenção. Tente novamente ao recarregar a página.'
+  }
+}
+
+const saveRetention = async () => {
+  if (savingRetention.value) return
+
+  const days = retentionDays.value
+  if (!Number.isInteger(days) || days < 1 || days > 3650) {
+    retentionError.value = 'Informe um prazo inteiro entre 1 e 3650 dias.'
+    retentionSaved.value = ''
+    return
+  }
+
+  if (
+    retentionEnabled.value
+    && (!savedRetentionEnabled.value || savedRetentionDays.value === null || days < savedRetentionDays.value)
+  ) {
+    const confirmed = window.confirm(
+      `Ativar a retenção por ${days} dias excluirá permanentemente os alertas recebidos antes desse prazo. Deseja continuar?`
+    )
+    if (!confirmed) return
+  }
+
+  savingRetention.value = true
+  retentionError.value = ''
+  retentionSaved.value = ''
+
+  try {
+    const result = await $fetch(`${config.public.apiBase}/settings/retention`, {
+      method: 'POST',
+      body: { enabled: retentionEnabled.value, retention_days: days }
+    })
+    retentionEnabled.value = Boolean(result.enabled)
+    savedRetentionEnabled.value = retentionEnabled.value
+    savedRetentionDays.value = retentionEnabled.value ? result.retention_days : null
+    retentionDays.value = result.retention_days
+    retentionSaved.value = result.deleted_alerts > 0
+      ? `Prazo salvo. ${result.deleted_alerts} alerta(s) antigo(s) removido(s).`
+      : result.enabled
+        ? 'Prazo de retenção salvo.'
+        : 'Retenção automática desativada; os alertas existentes foram mantidos.'
+  } catch (e) {
+    console.error('Failed to save alert retention settings', e)
+    retentionError.value = e?.data?.detail || 'Não foi possível salvar a retenção. Tente novamente.'
+  } finally {
+    savingRetention.value = false
   }
 }
 
@@ -747,6 +900,65 @@ const saveCredentials = async () => {
   flex-direction: column;
 }
 
+.retention-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.retention-form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+
+.retention-control {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.7fr) minmax(0, 1.3fr);
+  align-items: start;
+  gap: 20px 24px;
+}
+
+.retention-input-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.retention-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+
+.retention-toggle input {
+  accent-color: var(--primary);
+}
+
+.retention-input {
+  max-width: 160px;
+}
+
+.retention-input-row > span {
+  font-size: 16px;
+}
+
+.field-hint code {
+  color: var(--primary);
+  font-family: var(--font-mono);
+}
+
+.retention-warning {
+  padding: 16px;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  border-left: 2px solid var(--danger);
+  background: rgba(239, 68, 68, 0.06);
+  color: var(--danger);
+  font-size: 15px;
+  line-height: 1.5;
+}
+
 .credentials-form {
   display: flex;
   flex-direction: column;
@@ -919,6 +1131,10 @@ const saveCredentials = async () => {
   }
 
   .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .retention-control {
     grid-template-columns: minmax(0, 1fr);
   }
 

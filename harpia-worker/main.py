@@ -1,6 +1,7 @@
 from loguru import logger
 import asyncio
 import os
+import re
 import time
 import uuid
 from contextlib import suppress
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-from telethon import TelegramClient, events, errors
+from telethon import TelegramClient, events, errors, utils
 
 VERSION = "0.2.0"
 
@@ -17,6 +18,13 @@ VERSION = "0.2.0"
 # replaced after a complete snapshot is fetched successfully.
 watchlist: dict[str, tuple[str, str]] = {}  # lower(value) -> (original value, type)
 monitored_groups: set[str] = set()  # normalized names/ids
+monitoring_sources: list[dict] = []
+monitored_source_chat_ids: dict[int, dict] = {}
+source_health_states: dict[str, dict] = {}
+source_config_generation = 0
+source_config_wakeup = asyncio.Event()
+monitoring_started_at: Optional[datetime] = None
+source_health_retry_after = 0.0
 
 BACKEND_URL = os.getenv("BACKEND_URL", "http://harpia-backend:8000").rstrip("/")
 BACKEND_API_KEY = os.getenv("HARPIA_API_KEY", "").strip()
@@ -37,6 +45,23 @@ CONFIG_POLL_SECONDS = _positive_int_env("WORKER_CONFIG_POLL_SECONDS", 30)
 HEARTBEAT_SECONDS = _positive_int_env("WORKER_HEARTBEAT_SECONDS", 15)
 COMMAND_POLL_SECONDS = _positive_int_env("WORKER_COMMAND_POLL_SECONDS", 2)
 ALERT_QUEUE_SIZE = _positive_int_env("WORKER_ALERT_QUEUE_SIZE", 1000)
+SOURCE_RESOLUTION_TIMEOUT_SECONDS = _positive_int_env(
+    "WORKER_SOURCE_RESOLUTION_TIMEOUT_SECONDS", 15
+)
+SOURCE_RECHECK_SECONDS = _positive_int_env("WORKER_SOURCE_RECHECK_SECONDS", 300)
+SOURCE_TRANSIENT_RETRY_SECONDS = _positive_int_env(
+    "WORKER_SOURCE_TRANSIENT_RETRY_SECONDS", 30
+)
+SOURCE_HEALTH_ENDPOINT_RETRY_SECONDS = _positive_int_env(
+    "WORKER_SOURCE_HEALTH_RETRY_SECONDS", 300
+)
+CONTEXT_REQUEST_POLL_SECONDS = _positive_int_env(
+    "WORKER_CONTEXT_REQUEST_POLL_SECONDS", 1
+)
+CONTEXT_TELEGRAM_TIMEOUT_SECONDS = _positive_int_env(
+    "WORKER_CONTEXT_TELEGRAM_TIMEOUT_SECONDS", 8
+)
+MAX_CONTEXT_LOOKUPS_IN_FLIGHT = 5
 
 http_client: Optional[httpx.AsyncClient] = None
 
@@ -63,6 +88,8 @@ def now_iso() -> str:
 
 def apply_monitoring_config(data: dict) -> bool:
     """Replace the in-memory snapshot only after a full payload is parsed."""
+    global source_config_generation
+
     new_watchlist: dict[str, tuple[str, str]] = {}
     for item in data.get("watchlist") or []:
         value = str(item.get("value") or "").strip()
@@ -72,22 +99,83 @@ def apply_monitoring_config(data: dict) -> bool:
         new_watchlist[value.lower()] = (value, target_type)
 
     new_groups: set[str] = set()
+    new_sources: list[dict] = []
     for group in data.get("groups") or []:
         name = str(group.get("name") or "").strip()
-        if not name:
-            continue
-        new_groups.add(name.lower().replace("@", ""))
+        configured_chat_id = group.get("telegram_chat_id")
+        if configured_chat_id is not None:
+            configured_chat_id = str(configured_chat_id).strip() or None
+        group_id = group.get("id")
+        group_id_key = str(group_id).strip() if group_id is not None else ""
+        if not group_id_key:
+            group_id = None
 
-    changed = new_watchlist != watchlist or new_groups != monitored_groups
+        if name:
+            new_groups.add(name.lower().replace("@", ""))
+        if not name and not configured_chat_id and not group_id_key:
+            continue
+
+        source_key = (
+            f"id:{group_id_key}"
+            if group_id_key
+            else f"legacy:{name.lower().replace('@', '') or configured_chat_id}"
+        )
+        new_sources.append(
+            {
+                "key": source_key,
+                "id": group_id,
+                "name": name or None,
+                "telegram_chat_id": configured_chat_id,
+            }
+        )
+
+    sources_changed = new_sources != monitoring_sources
+    changed = (
+        new_watchlist != watchlist
+        or new_groups != monitored_groups
+        or sources_changed
+    )
     watchlist.clear()
     watchlist.update(new_watchlist)
     monitored_groups.clear()
     monitored_groups.update(new_groups)
 
     if changed:
+        if sources_changed:
+            new_sources_by_key = {source["key"]: source for source in new_sources}
+            retained_chat_ids = {}
+            retained_states = {}
+            for chat_id, old_source in monitored_source_chat_ids.items():
+                new_source = new_sources_by_key.get(old_source["key"])
+                if new_source is None:
+                    continue
+                old_chat_id = old_source.get("telegram_chat_id")
+                new_chat_id = new_source.get("telegram_chat_id")
+                same_configured_source = (
+                    old_chat_id == new_chat_id
+                    if old_chat_id is not None or new_chat_id is not None
+                    else old_source.get("name") == new_source.get("name")
+                )
+                if same_configured_source:
+                    retained_chat_ids[chat_id] = new_source
+                    old_state = source_health_states.get(old_source["key"])
+                    if old_state is not None:
+                        retained_states[old_source["key"]] = _source_state(
+                            new_source,
+                            old_state.get("status", "ready"),
+                            detail_code=old_state.get("detail_code"),
+                        )
+            monitoring_sources.clear()
+            monitoring_sources.extend(new_sources)
+            monitored_source_chat_ids.clear()
+            monitored_source_chat_ids.update(retained_chat_ids)
+            source_health_states.clear()
+            source_health_states.update(retained_states)
+            source_config_generation += 1
+            source_config_wakeup.set()
         logger.info(
             f"Monitoramento atualizado: {len(watchlist)} alvos e "
-            f"{len(monitored_groups)} grupos."
+            f"{len(monitoring_sources)} fontes."
         )
     return changed
 
@@ -146,6 +234,494 @@ async def refresh_monitoring_config() -> bool:
         return False
 
 
+def _source_state(
+    source: dict,
+    status: str,
+    *,
+    detail_code: Optional[str] = None,
+) -> dict:
+    state = {
+        "key": source["key"],
+        "id": source.get("id"),
+        "name": source.get("name"),
+        "telegram_chat_id": source.get("telegram_chat_id"),
+        "status": status,
+    }
+    if detail_code:
+        state["detail_code"] = detail_code
+    return state
+
+
+def _source_candidates(source: dict) -> list:
+    configured_chat_id = source.get("telegram_chat_id")
+    if configured_chat_id is not None and str(configured_chat_id).strip():
+        try:
+            return [int(configured_chat_id)]
+        except (TypeError, ValueError):
+            # This field is a numeric peer ID, never a username fallback.
+            return []
+
+    name = source.get("name")
+    if name:
+        candidate = name.strip()
+        # Legacy snapshots sometimes use a numeric group ID as the name.
+        try:
+            candidate = int(candidate)
+        except ValueError:
+            pass
+        return [candidate]
+    return []
+
+
+def _is_transient_resolution_error(exc: Exception) -> bool:
+    if isinstance(
+        exc,
+        (
+            asyncio.TimeoutError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            httpx.TransportError,
+        ),
+    ):
+        return True
+    return type(exc).__name__ in {
+        "FloodWaitError",
+        "InterdcCallErrorError",
+        "InterdcCallRichErrorError",
+        "InterdcCallUnknownError",
+        "RpcCallFailError",
+        "ServerError",
+        "TimedOutError",
+    }
+
+
+def _resolution_error_status(exc: Exception) -> str:
+    error_name = type(exc).__name__
+    if error_name in {
+        "ChannelPrivateError",
+        "ChatForbiddenError",
+        "ChatAdminRequiredError",
+        "UserBannedInChannelError",
+        "UserNotParticipantError",
+    }:
+        return "access_error"
+    if error_name in {
+        "PeerIdInvalidError",
+        "UsernameInvalidError",
+        "UsernameNotOccupiedError",
+    }:
+        return "unresolved"
+    return "error"
+
+
+async def _resolve_one_source(client: TelegramClient, source: dict) -> tuple[dict, Optional[int]]:
+    candidates = _source_candidates(source)
+    if not candidates:
+        return (
+            _source_state(
+                source,
+                "unresolved",
+                detail_code="missing_identifier",
+            ),
+            None,
+        )
+
+    last_error: Optional[Exception] = None
+    for candidate in candidates:
+        try:
+            entity = await asyncio.wait_for(
+                client.get_entity(candidate),
+                timeout=SOURCE_RESOLUTION_TIMEOUT_SECONDS,
+            )
+            permissions = await asyncio.wait_for(
+                client.get_permissions(entity, "me"),
+                timeout=SOURCE_RESOLUTION_TIMEOUT_SECONDS,
+            )
+            if permissions is None:
+                return (
+                    _source_state(
+                        source,
+                        "error",
+                        detail_code="unsupported_entity_type",
+                    ),
+                    None,
+                )
+            if getattr(permissions, "is_banned", False) or getattr(
+                permissions,
+                "has_left",
+                False,
+            ):
+                return (
+                    _source_state(
+                        source,
+                        "access_error",
+                        detail_code="not_active_participant",
+                    ),
+                    None,
+                )
+            canonical_id = int(utils.get_peer_id(entity))
+            resolved = _source_state(source, "ready")
+            resolved["telegram_chat_id"] = canonical_id
+            return resolved, canonical_id
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            last_error = exc
+
+    assert last_error is not None
+    status = _resolution_error_status(last_error)
+    detail_code = type(last_error).__name__
+    if _is_transient_resolution_error(last_error):
+        detail_code = f"transient_{detail_code}"
+    return (
+        _source_state(source, status, detail_code=detail_code),
+        None,
+    )
+
+
+def _source_health_payload() -> dict:
+    reports = []
+    for source in monitoring_sources:
+        state = source_health_states.get(source["key"])
+        if state is None:
+            state = _source_state(source, "unresolved", detail_code="resolving")
+        try:
+            group_id = int(state["id"])
+        except (KeyError, TypeError, ValueError):
+            # Legacy snapshots did not include the group database ID.
+            continue
+        report = {
+            "group_id": group_id,
+            "status": state["status"],
+        }
+        if state.get("detail_code") is not None:
+            report["detail_code"] = state["detail_code"]
+        reports.append(report)
+    return {"instance_id": INSTANCE_ID, "reports": reports}
+
+
+async def report_source_health() -> None:
+    global source_health_retry_after
+
+    if time.monotonic() < source_health_retry_after:
+        return
+    try:
+        response = await api_request(
+            "POST",
+            "/internal/worker/sources/health",
+            json_body=_source_health_payload(),
+            retries=1,
+            timeout=10.0,
+        )
+        if response.status_code in (404, 405):
+            # Older backend deployments do not have this endpoint yet. Back
+            # off so reconciliation does not probe it on every source pass.
+            source_health_retry_after = (
+                time.monotonic() + SOURCE_HEALTH_ENDPOINT_RETRY_SECONDS
+            )
+            return
+        if response.status_code not in (200, 201, 204):
+            logger.warning(
+                "Backend rejected source health report "
+                f"({response.status_code})."
+            )
+    except Exception as exc:
+        logger.debug(f"Failed to report source health: {exc}")
+
+
+async def _lookup_replied_message(client: TelegramClient, request: dict) -> dict:
+    """Resolve context only for a currently monitored chat and persisted hit."""
+    try:
+        request_id = str(request["request_id"])
+        chat_id = int(request["chat_id"])
+        message_id = int(request["message_id"])
+        if message_id <= 0 or chat_id not in monitored_source_chat_ids:
+            return {"request_id": request_id, "status": "unavailable"}
+    except (KeyError, TypeError, ValueError):
+        return {
+            "request_id": str(request.get("request_id") or ""),
+            "status": "unavailable",
+        }
+
+    try:
+        entity = await asyncio.wait_for(
+            client.get_entity(chat_id),
+            timeout=CONTEXT_TELEGRAM_TIMEOUT_SECONDS,
+        )
+        hit = await asyncio.wait_for(
+            client.get_messages(entity, ids=message_id),
+            timeout=CONTEXT_TELEGRAM_TIMEOUT_SECONDS,
+        )
+        if hit is None or int(getattr(hit, "id", 0)) != message_id:
+            return {"request_id": request_id, "status": "unavailable"}
+
+        reply_header = getattr(hit, "reply_to", None)
+        replied_message_id = getattr(reply_header, "reply_to_msg_id", None)
+        if replied_message_id is None:
+            replied_message_id = getattr(hit, "reply_to_msg_id", None)
+        if replied_message_id is None:
+            return {"request_id": request_id, "status": "not_a_reply"}
+
+        reply_peer = getattr(reply_header, "reply_to_peer_id", None)
+        if reply_peer is not None:
+            try:
+                if int(utils.get_peer_id(reply_peer)) != chat_id:
+                    return {"request_id": request_id, "status": "unavailable"}
+            except (TypeError, ValueError):
+                return {"request_id": request_id, "status": "unavailable"}
+
+        replied = await asyncio.wait_for(
+            client.get_messages(entity, ids=int(replied_message_id)),
+            timeout=CONTEXT_TELEGRAM_TIMEOUT_SECONDS,
+        )
+        if replied is None or getattr(replied, "id", None) != int(replied_message_id):
+            return {"request_id": request_id, "status": "unavailable"}
+
+        message_text = getattr(replied, "raw_text", None)
+        if message_text is None:
+            message_text = getattr(replied, "message", "") or ""
+        if not isinstance(message_text, str) or len(message_text) > 65536:
+            return {"request_id": request_id, "status": "unavailable"}
+
+        result = {
+            "request_id": request_id,
+            "status": "found",
+            "message_text": message_text,
+            "message_id": str(replied.id),
+        }
+        message_date = getattr(replied, "date", None)
+        if message_date is not None:
+            result["date"] = message_date.isoformat()
+
+        # A public t.me link is emitted only for a username returned by the
+        # resolved Telegram entity and a positive Telegram message ID.
+        username = getattr(entity, "username", None)
+        if (
+            isinstance(username, str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", username)
+        ):
+            result["link"] = f"https://t.me/{username}/{replied.id}"
+        return result
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # Telegram errors can be verbose; never log message contents or payloads.
+        return {"request_id": request_id, "status": "unavailable"}
+
+
+async def _process_context_request(client: TelegramClient, request: dict) -> None:
+    result = await _lookup_replied_message(client, request)
+    try:
+        response = await api_request(
+            "POST",
+            "/internal/worker/context-results",
+            json_body=result,
+            retries=1,
+            timeout=10.0,
+        )
+        if response.status_code != 200:
+            logger.debug(
+                "Backend did not accept a context lookup result "
+                f"({response.status_code})."
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug(
+            "Failed to return a context lookup result "
+            f"({type(exc).__name__})."
+        )
+
+
+async def context_request_loop(client: TelegramClient) -> None:
+    """Polls its own transient queue; auth/reset commands remain independent."""
+    tasks: set[asyncio.Task] = set()
+    try:
+        while True:
+            tasks = {task for task in tasks if not task.done()}
+            available = MAX_CONTEXT_LOOKUPS_IN_FLIGHT - len(tasks)
+            if available > 0:
+                try:
+                    response = await api_request(
+                        "GET",
+                        f"/internal/worker/context-requests?limit={available}",
+                        retries=1,
+                        timeout=5.0,
+                    )
+                    if response.status_code == 200:
+                        for request in response.json().get("requests", []):
+                            tasks.add(
+                                asyncio.create_task(
+                                    _process_context_request(client, request)
+                                )
+                            )
+                    elif response.status_code not in (404, 405):
+                        logger.debug(
+                            "Backend rejected context lookup polling "
+                            f"({response.status_code})."
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug(
+                        "Failed to poll context lookups "
+                        f"({type(exc).__name__})."
+                    )
+            await asyncio.sleep(CONTEXT_REQUEST_POLL_SECONDS)
+    finally:
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def reconcile_monitoring_sources(client: TelegramClient) -> bool:
+    """Resolve every configured source independently to its canonical peer ID."""
+    generation = source_config_generation
+    sources = list(monitoring_sources)
+    configured_keys = {source["key"] for source in sources}
+    monitored_source_chat_ids_copy = {
+        chat_id: source
+        for chat_id, source in monitored_source_chat_ids.items()
+        if source["key"] in configured_keys
+    }
+    monitored_source_chat_ids.clear()
+    monitored_source_chat_ids.update(monitored_source_chat_ids_copy)
+
+    for source in sources:
+        if (
+            source["key"] not in source_health_states
+            or not any(
+                configured_source["key"] == source["key"]
+                for configured_source in monitored_source_chat_ids.values()
+            )
+        ):
+            source_health_states[source["key"]] = _source_state(
+                source,
+                "unresolved",
+                detail_code="resolving",
+            )
+
+    async def resolve_with_source(source: dict):
+        try:
+            return source, await _resolve_one_source(client, source)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return source, exc
+
+    resolution_tasks = [
+        asyncio.create_task(resolve_with_source(source)) for source in sources
+    ]
+    health_report_task: Optional[asyncio.Task] = None
+    health_report_dirty = False
+
+    def schedule_health_report() -> None:
+        nonlocal health_report_task, health_report_dirty
+        health_report_dirty = True
+        if health_report_task is None or health_report_task.done():
+            health_report_task = asyncio.create_task(report_source_health())
+            health_report_dirty = False
+
+    try:
+        for completed in asyncio.as_completed(resolution_tasks):
+            source, result = await completed
+            if generation != source_config_generation:
+                continue
+            if isinstance(result, Exception):
+                transient = _is_transient_resolution_error(result)
+                state = _source_state(
+                    source,
+                    _resolution_error_status(result),
+                    detail_code=(
+                        f"transient_{type(result).__name__}"
+                        if transient
+                        else type(result).__name__
+                    ),
+                )
+                canonical_id = None
+            else:
+                state, canonical_id = result
+                transient = str(state.get("detail_code") or "").startswith(
+                    "transient_"
+                )
+
+            if not transient:
+                for chat_id, mapped_source in list(monitored_source_chat_ids.items()):
+                    if mapped_source["key"] == source["key"]:
+                        del monitored_source_chat_ids[chat_id]
+
+            source_health_states[source["key"]] = state
+            if canonical_id is not None:
+                monitored_source_chat_ids[canonical_id] = source
+                logger.info(
+                    f"Fonte monitorada: {source.get('name') or source.get('key')} "
+                    f"(Telegram ID {canonical_id})."
+                )
+            elif transient and any(
+                mapped_source["key"] == source["key"]
+                for mapped_source in monitored_source_chat_ids.values()
+            ):
+                logger.warning(
+                    f"Verificação temporariamente indisponível para "
+                    f"{source.get('name') or source.get('key')}; "
+                    "mantendo o último ID Telegram confirmado."
+                )
+            else:
+                logger.warning(
+                    f"Fonte não monitorada: {source.get('name') or source.get('key')} "
+                    f"({state['status']})."
+                )
+            schedule_health_report()
+
+        if health_report_task is not None:
+            await health_report_task
+        if health_report_dirty or not sources:
+            await report_source_health()
+
+        if generation != source_config_generation:
+            # A newer full snapshot arrived while Telethon was resolving this one.
+            return False
+        return True
+    finally:
+        for task in resolution_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*resolution_tasks, return_exceptions=True)
+        if health_report_task is not None:
+            if not health_report_task.done():
+                health_report_task.cancel()
+            await asyncio.gather(health_report_task, return_exceptions=True)
+
+
+async def source_monitor_loop(client: TelegramClient, last_generation: int):
+    """Re-resolves sources on config changes and periodically retries failures."""
+    while True:
+        if source_config_generation == last_generation:
+            source_config_wakeup.clear()
+            # Do not lose a config update that raced with clearing the event.
+            if source_config_generation == last_generation:
+                has_transient_error = any(
+                    str(state.get("detail_code") or "").startswith("transient_")
+                    for state in source_health_states.values()
+                )
+                retry_seconds = (
+                    SOURCE_TRANSIENT_RETRY_SECONDS
+                    if has_transient_error
+                    else SOURCE_RECHECK_SECONDS
+                )
+                try:
+                    await asyncio.wait_for(
+                        source_config_wakeup.wait(),
+                        timeout=retry_seconds,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+        if await reconcile_monitoring_sources(client):
+            last_generation = source_config_generation
+
+
 async def config_poll_loop():
     delay = CONFIG_POLL_SECONDS
     while True:
@@ -166,7 +742,7 @@ async def heartbeat_loop():
             "instance_id": INSTANCE_ID,
             "analyzed_messages": analyzed_messages,
             "watchlist_size": len(watchlist),
-            "monitored_groups_count": len(monitored_groups),
+            "monitored_groups_count": len(monitoring_sources),
         }
         try:
             response = await api_request(
@@ -411,21 +987,33 @@ async def alert_sender_loop():
 def build_event_handler():
     async def handler(event):
         try:
-            if not monitored_groups:
+            started_at = monitoring_started_at
+            if started_at is None or not monitored_source_chat_ids:
+                return
+
+            event_date = getattr(event, "date", None)
+            if event_date is None:
+                event_date = getattr(getattr(event, "message", None), "date", None)
+            if event_date is None:
+                return
+            if event_date.tzinfo is None:
+                event_date = event_date.replace(tzinfo=timezone.utc)
+            if event_date < started_at:
+                return
+
+            try:
+                canonical_chat_id = int(event.chat_id)
+            except (AttributeError, TypeError, ValueError):
+                return
+            source = monitored_source_chat_ids.get(canonical_chat_id)
+            if source is None:
                 return
 
             chat = await event.get_chat()
             chat_username = getattr(chat, "username", None)
-            chat_id = str(event.chat_id)
+            chat_id = str(canonical_chat_id)
 
-            is_monitored = chat_id in monitored_groups
-            if chat_username:
-                normalized_username = chat_username.lower().replace("@", "")
-                is_monitored = is_monitored or normalized_username in monitored_groups
-            if not is_monitored:
-                return
-
-            mark_message_analyzed(event.chat_id, event.id)
+            mark_message_analyzed(canonical_chat_id, event.id)
 
             text = event.raw_text or ""
             lowered = text.lower()
@@ -469,13 +1057,23 @@ async def telegram_loop():
             await wait_for_credentials_change(api_id, api_hash)
             continue
 
-        client = TelegramClient("session/harpia_session", api_id_int, api_hash)
+        global monitoring_started_at
+        monitoring_started_at = None
+        monitored_source_chat_ids.clear()
+        client = TelegramClient(
+            "session/harpia_session",
+            api_id_int,
+            api_hash,
+            catch_up=False,
+        )
         client.add_event_handler(
             build_event_handler(),
             events.NewMessage(outgoing=True, incoming=True),
         )
 
         command_task: Optional[asyncio.Task] = None
+        source_task: Optional[asyncio.Task] = None
+        context_task: Optional[asyncio.Task] = None
         session_ending = asyncio.Event()
 
         try:
@@ -487,12 +1085,24 @@ async def telegram_loop():
                 logger.info("Autenticação reiniciada; solicitando novo código.")
                 continue
 
+            # Establish the live-only cutoff before resolving sources. Each
+            # source becomes eligible as soon as its own check succeeds.
+            monitoring_started_at = datetime.now(timezone.utc)
             set_worker_status("connected")
             logger.info("Worker is connected to Telegram and monitoring!")
 
             command_task = asyncio.create_task(
                 monitor_session_commands(client, session_ending)
             )
+            while not await reconcile_monitoring_sources(client):
+                pass
+            if session_ending.is_set():
+                continue
+
+            source_task = asyncio.create_task(
+                source_monitor_loop(client, source_config_generation)
+            )
+            context_task = asyncio.create_task(context_request_loop(client))
 
             await client.run_until_disconnected()
 
@@ -520,10 +1130,13 @@ async def telegram_loop():
                 set_worker_status("restarting")
                 await asyncio.sleep(5)
         finally:
-            if command_task:
-                command_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await command_task
+            for task in (command_task, source_task, context_task):
+                if task:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+            monitoring_started_at = None
+            monitored_source_chat_ids.clear()
             if client.is_connected():
                 try:
                     await client.disconnect()

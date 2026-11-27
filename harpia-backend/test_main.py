@@ -1,6 +1,9 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -43,6 +46,7 @@ def clean_database():
     database.Base.metadata.drop_all(bind=engine)
     database.Base.metadata.create_all(bind=engine)
     main.worker_commands.consume_all()
+    main.worker_context_requests.clear()
     yield
 
 
@@ -167,7 +171,11 @@ def test_internal_monitoring_config_snapshot():
         json={"target_type": "domain", "value": "empresa.com"},
         headers=AUTH,
     )
-    client.post("/groups/", json={"name": "@canal"}, headers=AUTH)
+    client.post(
+        "/groups/",
+        json={"name": "@canal", "telegram_chat_id": "-100456"},
+        headers=AUTH,
+    )
 
     response = client.get("/internal/monitoring-config", headers=AUTH)
     assert response.status_code == 200
@@ -175,7 +183,133 @@ def test_internal_monitoring_config_snapshot():
     assert data["watchlist"] == [
         {"value": "empresa.com", "target_type": "domain"}
     ]
-    assert data["groups"] == [{"name": "@canal"}]
+    group = client.get("/groups/", headers=AUTH).json()[0]
+    assert data["groups"] == [
+        {
+            "id": group["id"],
+            "name": "@canal",
+            "telegram_chat_id": "-100456",
+        }
+    ]
+
+
+def test_source_health_reports_only_configured_groups_and_exposes_current_details():
+    group = client.post(
+        "/groups/",
+        json={"name": "@canal", "telegram_chat_id": "-100123"},
+        headers=AUTH,
+    ).json()
+    other_group = client.post(
+        "/groups/",
+        json={"name": "@outro"},
+        headers=AUTH,
+    ).json()
+
+    report = {
+        "instance_id": "worker-instance-1",
+        "reports": [
+            {
+                "group_id": group["id"],
+                "status": "access_error",
+                "detail_code": "channel_private",
+            },
+            {
+                "group_id": other_group["id"] + 1000,
+                "status": "ready",
+                "detail_code": "ignored_unconfigured_group",
+            },
+        ],
+    }
+    assert client.post(
+        "/internal/worker/sources/health",
+        json=report,
+    ).status_code == 401
+
+    accepted = client.post(
+        "/internal/worker/sources/health",
+        json=report,
+        headers=AUTH,
+    )
+    assert accepted.status_code == 200
+    assert accepted.json() == {"ok": True}
+
+    # Without a current heartbeat, reports are kept but never presented as live.
+    sources = client.get("/groups/status", headers=AUTH).json()["sources"]
+    assert [source["status"] for source in sources] == ["unknown", "unknown"]
+    assert sources[0]["last_reported_at"] is not None
+    assert "detail_code" not in sources[0]
+
+    client.post(
+        "/internal/worker/heartbeat",
+        json=heartbeat_payload(instance_id="worker-instance-1"),
+        headers=AUTH,
+    )
+    sources = client.get("/groups/status", headers=AUTH).json()["sources"]
+    assert sources[0]["status"] == "access_error"
+    assert sources[0]["detail_code"] == "channel_private"
+    assert sources[0]["name"] == "@canal"
+    assert sources[0]["telegram_chat_id"] == "-100123"
+    assert sources[1]["status"] == "unknown"
+    assert sources[1]["last_reported_at"] is None
+
+
+def test_source_status_is_unknown_when_worker_is_stale_or_report_is_from_old_instance():
+    group = client.post(
+        "/groups/",
+        json={"name": "@canal"},
+        headers=AUTH,
+    ).json()
+    client.post(
+        "/internal/worker/heartbeat",
+        json=heartbeat_payload(instance_id="worker-instance-1"),
+        headers=AUTH,
+    )
+    client.post(
+        "/internal/worker/sources/health",
+        json={
+            "instance_id": "worker-instance-1",
+            "reports": [{"group_id": group["id"], "status": "ready"}],
+        },
+        headers=AUTH,
+    )
+    assert client.get("/groups/status", headers=AUTH).json()["sources"][0][
+        "status"
+    ] == "ready"
+
+    client.post(
+        "/internal/worker/heartbeat",
+        json=heartbeat_payload(instance_id="worker-instance-2"),
+        headers=AUTH,
+    )
+    assert client.get("/groups/status", headers=AUTH).json()["sources"][0][
+        "status"
+    ] == "unknown"
+
+    db = TestingSessionLocal()
+    try:
+        state = db.get(models.WorkerState, 1)
+        state.last_heartbeat = datetime.now(timezone.utc) - timedelta(
+            seconds=main.WORKER_STALE_AFTER_SECONDS + 1
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    source = client.get("/groups/status", headers=AUTH).json()["sources"][0]
+    assert source["status"] == "unknown"
+    assert source["last_reported_at"] is not None
+
+
+def test_source_health_rejects_invalid_status_and_groups_status_requires_auth():
+    assert client.get("/groups/status").status_code == 401
+    assert client.post(
+        "/internal/worker/sources/health",
+        json={
+            "instance_id": "worker-instance-1",
+            "reports": [{"group_id": 1, "status": "monitoring"}],
+        },
+        headers=AUTH,
+    ).status_code == 422
 
 
 def test_heartbeat_accumulates_stats_across_worker_instances():
@@ -284,6 +418,453 @@ def test_alert_ingestion_is_idempotent_and_filterable():
     assert other_type.json() == []
 
 
+def test_context_lookup_is_correlated_transient_and_uses_saved_alert_identity(
+    monkeypatch,
+):
+    alert_ids = []
+    for message_id in ("42", "43"):
+        created = client.post(
+            "/internal/alerts",
+            json=alert_payload(
+                telegram_group_id="-100123",
+                telegram_message_id=message_id,
+            ),
+            headers=AUTH,
+        )
+        alert_ids.append(created.json()["alert"]["id"])
+
+    client.post(
+        "/internal/worker/heartbeat",
+        json=heartbeat_payload(),
+        headers=AUTH,
+    )
+
+    monkeypatch.setattr(main, "WORKER_CONTEXT_TIMEOUT_SECONDS", 5)
+    requests = []
+    responses = []
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        request_client = TestClient(main.app)
+        for alert_id in alert_ids:
+            future = executor.submit(
+                request_client.post,
+                f"/feed/{alert_id}/context",
+                # Browser-supplied identifiers are ignored; the alert row is
+                # the sole source of the worker's chat/message pair.
+                json={"chat_id": "-100999", "message_id": "999"},
+                headers=AUTH,
+            )
+
+            polled_requests = []
+            deadline = time.monotonic() + 3
+            while not polled_requests and time.monotonic() < deadline:
+                polled = client.get(
+                    "/internal/worker/context-requests?limit=8",
+                    headers=AUTH,
+                )
+                assert polled.status_code == 200
+                polled_requests.extend(polled.json()["requests"])
+                if not polled_requests:
+                    time.sleep(0.01)
+
+            assert len(polled_requests) == 1
+            request = polled_requests[0]
+            requests.append(request)
+            assert request["chat_id"] == "-100123"
+
+            result = client.post(
+                "/internal/worker/context-results",
+                json={
+                    "request_id": request["request_id"],
+                    "status": "found",
+                    "message_text": f"Contexto privado de {request['message_id']}",
+                    "message_id": str(int(request["message_id"]) - 1),
+                    "date": datetime.now(timezone.utc).isoformat(),
+                    "link": (
+                        "https://t.me/canal_publico/"
+                        f"{int(request['message_id']) - 1}"
+                    ),
+                },
+                headers=AUTH,
+            )
+            assert result.status_code == 200
+            assert result.json() == {"accepted": True}
+
+            response = future.result(timeout=2)
+            assert response.status_code == 200
+            responses.append(response.json())
+
+    by_message_id = {request["message_id"]: request for request in requests}
+    assert by_message_id["42"]["chat_id"] == "-100123"
+    assert by_message_id["43"]["chat_id"] == "-100123"
+
+    contexts = {response["message_text"]: response for response in responses}
+    assert contexts["Contexto privado de 42"]["message_id"] == "41"
+    assert contexts["Contexto privado de 43"]["message_id"] == "42"
+    assert contexts["Contexto privado de 42"]["link"] == (
+        "https://t.me/canal_publico/41"
+    )
+    assert contexts["Contexto privado de 43"]["link"] == (
+        "https://t.me/canal_publico/42"
+    )
+
+    late = client.post(
+        "/internal/worker/context-results",
+        json={
+            "request_id": requests[0]["request_id"],
+            "status": "found",
+            "message_text": "resposta atrasada",
+        },
+        headers=AUTH,
+    )
+    assert late.json() == {"accepted": False}
+
+
+def test_context_lookup_reports_offline_missing_and_rejects_internal_access():
+    alert_id = client.post(
+        "/internal/alerts",
+        json=alert_payload(),
+        headers=AUTH,
+    ).json()["alert"]["id"]
+
+    assert client.post(f"/feed/{alert_id}/context", headers=AUTH).json() == {
+        "status": "worker_offline"
+    }
+    assert client.post(f"/feed/{uuid.uuid4()}/context", headers=AUTH).status_code == 404
+    assert client.post("/feed/not-a-uuid/context", headers=AUTH).status_code == 422
+    assert client.post(f"/feed/{alert_id}/context").status_code == 401
+    assert client.get("/internal/worker/context-requests").status_code == 401
+    assert client.post(
+        "/internal/worker/context-results",
+        json={
+            "request_id": str(uuid.uuid4()),
+            "status": "found",
+            "message_text": "sem correlação",
+        },
+        headers=AUTH,
+    ).json() == {"accepted": False}
+
+
+def test_context_lookup_drops_untrusted_or_non_telegram_links():
+    assert main._safe_telegram_message_link(
+        "javascript:alert(1)",
+        "42",
+    ) is None
+    assert main._safe_telegram_message_link(
+        "https://t.me.evil.example/canal/42",
+        "42",
+    ) is None
+    assert main._safe_telegram_message_link(
+        "https://t.me/canal_publico/43",
+        "42",
+    ) is None
+    assert main._safe_telegram_message_link(
+        "https://t.me/canal_publico/42",
+        "42",
+    ) == "https://t.me/canal_publico/42"
+
+
+def test_context_lookup_times_out_without_leaving_a_pending_request(monkeypatch):
+    alert_id = client.post(
+        "/internal/alerts",
+        json=alert_payload(),
+        headers=AUTH,
+    ).json()["alert"]["id"]
+    client.post(
+        "/internal/worker/heartbeat",
+        json=heartbeat_payload(),
+        headers=AUTH,
+    )
+    monkeypatch.setattr(main, "WORKER_CONTEXT_TIMEOUT_SECONDS", 0.01)
+
+    response = client.post(f"/feed/{alert_id}/context", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "unavailable"}
+    assert main.worker_context_requests.consume(8) == []
+
+
+def test_context_request_queue_is_bounded_and_ignores_late_results():
+    queue = main.WorkerContextRequestQueue(max_pending=1, ttl_seconds=30)
+    request_id, future = queue.add("-100123", "42")
+
+    assert queue.add("-100123", "43") is None
+    assert queue.consume(1) == [
+        {
+            "request_id": request_id,
+            "chat_id": "-100123",
+            "message_id": "42",
+        }
+    ]
+
+    result = main.schemas.WorkerContextResult(
+        request_id=request_id,
+        status="found",
+        message_text="transient",
+    )
+    assert queue.complete(result) is True
+    assert future.result().message_text == "transient"
+    queue.discard(request_id)
+    assert queue.complete(result) is False
+
+
+def test_context_request_queue_correlates_results_completed_out_of_order():
+    queue = main.WorkerContextRequestQueue(max_pending=2, ttl_seconds=30)
+    request_id_42, future_42 = queue.add("-100123", "42")
+    request_id_43, future_43 = queue.add("-100123", "43")
+
+    requests = queue.consume(2)
+    assert requests == [
+        {
+            "request_id": request_id_42,
+            "chat_id": "-100123",
+            "message_id": "42",
+        },
+        {
+            "request_id": request_id_43,
+            "chat_id": "-100123",
+            "message_id": "43",
+        },
+    ]
+
+    result_43 = main.schemas.WorkerContextResult(
+        request_id=request_id_43,
+        status="found",
+        message_text="Contexto privado de 43",
+    )
+    result_42 = main.schemas.WorkerContextResult(
+        request_id=request_id_42,
+        status="found",
+        message_text="Contexto privado de 42",
+    )
+    assert queue.complete(result_43) is True
+    assert queue.complete(result_42) is True
+
+    assert future_42.result().message_text == "Contexto privado de 42"
+    assert future_43.result().message_text == "Contexto privado de 43"
+
+
+def test_retention_settings_default_persist_and_validate():
+    default = client.get("/settings/retention", headers=AUTH)
+    assert default.status_code == 200
+    assert default.json() == {"enabled": False, "retention_days": 30}
+
+    updated = client.post(
+        "/settings/retention",
+        json={"retention_days": 45},
+        headers=AUTH,
+    )
+    assert updated.status_code == 200
+    assert updated.json() == {
+        "enabled": True,
+        "retention_days": 45,
+        "deleted_alerts": 0,
+    }
+    assert client.get("/settings/retention", headers=AUTH).json() == {
+        "enabled": True,
+        "retention_days": 45,
+    }
+
+    assert client.post(
+        "/settings/retention",
+        json={"retention_days": 0},
+        headers=AUTH,
+    ).status_code == 422
+    assert client.post(
+        "/settings/retention",
+        json={"retention_days": 3651},
+        headers=AUTH,
+    ).status_code == 422
+
+    old_received = datetime.now(timezone.utc) - timedelta(days=100)
+    db = TestingSessionLocal()
+    try:
+        db.add(
+            models.Alert(
+                id="retention-disabled-alert",
+                target_value="ceo@empresa.com",
+                target_type="email",
+                telegram_group_id="123",
+                telegram_group_name="Grupo",
+                telegram_message_id="retention-disabled-message",
+                message_text="Alerta mantido ao desativar retenção",
+                timestamp=old_received,
+                received_at=old_received,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    disabled = client.post(
+        "/settings/retention",
+        json={"enabled": False, "retention_days": 45},
+        headers=AUTH,
+    )
+    assert disabled.status_code == 200
+    assert disabled.json() == {
+        "enabled": False,
+        "retention_days": 30,
+        "deleted_alerts": 0,
+    }
+    assert client.get("/settings/retention", headers=AUTH).json() == {
+        "enabled": False,
+        "retention_days": 30,
+    }
+    assert "retention-disabled-alert" in [
+        item["id"] for item in client.get("/feed/history", headers=AUTH).json()
+    ]
+
+
+def test_unconfigured_retention_keeps_old_alerts_visible_and_cleanup_is_noop(
+    monkeypatch,
+):
+    old_received = datetime.now(timezone.utc) - timedelta(days=100)
+    db = TestingSessionLocal()
+    try:
+        db.add(
+            models.Alert(
+                id="legacy-alert",
+                target_value="ceo@empresa.com",
+                target_type="email",
+                telegram_group_id="123",
+                telegram_group_name="Grupo",
+                telegram_message_id="legacy-message",
+                message_text="Alerta histórico",
+                timestamp=old_received,
+                received_at=old_received,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    assert client.get("/settings/retention", headers=AUTH).json() == {
+        "enabled": False,
+        "retention_days": 30,
+    }
+    assert [item["id"] for item in client.get(
+        "/feed/history", headers=AUTH
+    ).json()] == ["legacy-alert"]
+    assert client.get("/system/status", headers=AUTH).json()["stats"]["alerts"] == 1
+
+    monkeypatch.setattr(main.database, "SessionLocal", TestingSessionLocal)
+    assert main.run_retention_cleanup() == 0
+
+    db = TestingSessionLocal()
+    try:
+        assert db.query(models.Alert).filter_by(id="legacy-alert").count() == 1
+        assert db.get(models.RetentionSettings, 1) is None
+    finally:
+        db.close()
+
+
+def test_reducing_retention_prunes_by_received_at_and_emits_feed_reset():
+    now = datetime.now(timezone.utc)
+    db = TestingSessionLocal()
+    try:
+        db.add_all(
+            [
+                models.Alert(
+                    id="expired",
+                    target_value="ceo@empresa.com",
+                    target_type="email",
+                    telegram_group_id="123",
+                    telegram_group_name="Grupo",
+                    telegram_message_id="old-received",
+                    message_text="Alerta recebido há seis dias",
+                    # Message timestamp must not determine retention.
+                    timestamp=now,
+                    received_at=now - timedelta(days=6),
+                ),
+                models.Alert(
+                    id="retained",
+                    target_value="ceo@empresa.com",
+                    target_type="email",
+                    telegram_group_id="123",
+                    telegram_group_name="Grupo",
+                    telegram_message_id="old-message",
+                    message_text="Mensagem antiga recebida ontem",
+                    timestamp=now - timedelta(days=100),
+                    received_at=now - timedelta(days=1),
+                ),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    queue = main.event_broker.subscribe()
+    try:
+        response = client.post(
+            "/settings/retention",
+            json={"retention_days": 5},
+            headers=AUTH,
+        )
+        assert response.status_code == 200
+        assert response.json() == {
+            "enabled": True,
+            "retention_days": 5,
+            "deleted_alerts": 1,
+        }
+
+        event_name, payload = queue.get_nowait()
+        assert event_name == "feed-reset"
+        assert json.loads(payload) == {"retention_days": 5, "deleted_alerts": 1}
+    finally:
+        main.event_broker.unsubscribe(queue)
+
+    history = client.get("/feed/history", headers=AUTH)
+    assert history.status_code == 200
+    assert [item["id"] for item in history.json()] == ["retained"]
+
+
+def test_increasing_retention_does_not_purge_expired_alerts_on_save():
+    configured = client.post(
+        "/settings/retention",
+        json={"retention_days": 5},
+        headers=AUTH,
+    )
+    assert configured.status_code == 200
+
+    received_at = datetime.now(timezone.utc) - timedelta(days=20)
+    db = TestingSessionLocal()
+    try:
+        db.add(
+            models.Alert(
+                id="outside-new-limit",
+                target_value="ceo@empresa.com",
+                target_type="email",
+                telegram_group_id="123",
+                telegram_group_name="Grupo",
+                telegram_message_id="outside-new-limit-message",
+                message_text="Alerta fora do novo prazo",
+                timestamp=received_at,
+                received_at=received_at,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    increased = client.post(
+        "/settings/retention",
+        json={"retention_days": 10},
+        headers=AUTH,
+    )
+    assert increased.status_code == 200
+    assert increased.json() == {
+        "enabled": True,
+        "retention_days": 10,
+        "deleted_alerts": 0,
+    }
+
+    db = TestingSessionLocal()
+    try:
+        assert db.query(models.Alert).filter_by(id="outside-new-limit").count() == 1
+    finally:
+        db.close()
+
+
 def test_feed_is_ordered_by_event_timestamp():
     older = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc).isoformat()
     newer = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc).isoformat()
@@ -345,6 +926,7 @@ def test_new_session_requires_connected_worker_and_enqueues_reset():
 def test_internal_endpoints_require_api_key():
     assert client.get("/internal/worker/status").status_code == 401
     assert client.get("/system/status").status_code == 401
+    assert client.get("/settings/retention").status_code == 401
     assert client.get("/system/health").status_code == 200
 
 

@@ -1,4 +1,14 @@
-from sqlalchemy import Column, Index, Integer, String, Boolean, DateTime, Text, UniqueConstraint
+from sqlalchemy import (
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Boolean,
+    Text,
+    UniqueConstraint,
+)
 from datetime import datetime, timezone
 from database import Base
 
@@ -30,6 +40,30 @@ class Credentials(Base):
     api_id = Column(String)
     api_hash = Column(String)
     phone = Column(String, nullable=True)
+
+
+class RetentionSettings(Base):
+    """Persisted alert retention policy (the application uses the row with id 1)."""
+
+    __tablename__ = "retention_settings"
+    id = Column(Integer, primary_key=True)
+    retention_days = Column(Integer, nullable=False, default=30)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class GroupSourceHealth(Base):
+    """Latest worker health report for a configured Telegram source."""
+
+    __tablename__ = "group_source_health"
+    group_id = Column(
+        Integer,
+        ForeignKey("monitored_groups.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    instance_id = Column(String(64), nullable=False)
+    status = Column(String(32), nullable=False)
+    detail_code = Column(String(128), nullable=True)
+    reported_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class Alert(Base):
