@@ -1,8 +1,17 @@
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import main
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolate_alert_spool(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "ALERT_SPOOL_PATH", tmp_path / "pending.jsonl")
+    main.spooled_queued_keys.clear()
+    yield
 
 
 def reset_state():
@@ -18,6 +27,8 @@ def reset_state():
     main.source_config_wakeup = asyncio.Event()
     main.monitoring_started_at = None
     main.source_health_retry_after = 0.0
+    main.spooled_queued_keys.clear()
+    main.ALERT_SPOOL_PATH.unlink(missing_ok=True)
     while not main.alert_queue.empty():
         main.alert_queue.get_nowait()
         main.alert_queue.task_done()
@@ -76,6 +87,88 @@ def test_apply_monitoring_config_ignores_empty_items():
     assert main.watchlist == {}
     assert main.monitored_groups == set()
     assert main.monitoring_sources == []
+
+
+def test_cpf_matching_accepts_formatted_and_unformatted_target():
+    assert main.target_matches("CPF 123.456.789-01", "12345678901", "cpf")
+    assert main.target_matches("CPF 12345678901", "123.456.789-01", "cpf")
+    assert not main.target_matches("CPF 123456789012", "12345678901", "cpf")
+    assert not main.target_matches("123 456 789 01", "12345678901", "cpf")
+
+
+def test_numeric_positive_source_name_is_not_resolved_as_telegram_user():
+    assert main._source_candidates({"name": "1234567"}) == []
+    assert main._source_candidates({"name": "-1001234567"}) == [-1001234567]
+    assert main._source_candidates(
+        {"name": "old-name", "resolved_chat_id": "-100987654"}
+    ) == [-100987654]
+
+
+def test_alert_spool_replays_pending_hit_and_removes_it_after_acceptance():
+    payload = {
+        "telegram_group_id": "-100123",
+        "telegram_message_id": "42",
+        "message_text": "matching alert text",
+    }
+    asyncio.run(main.queue_alert(payload))
+    assert main.ALERT_SPOOL_PATH.exists()
+
+    main.alert_queue.get_nowait()
+    main.alert_queue.task_done()
+    main.spooled_queued_keys.clear()
+    asyncio.run(main._replay_spooled_alerts())
+    assert main.alert_queue.get_nowait() == payload
+    main.alert_queue.task_done()
+
+    main._remove_spooled_alert(payload)
+    assert not main.ALERT_SPOOL_PATH.exists()
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 405, 429])
+def test_alert_sender_retains_spool_on_retryable_errors(monkeypatch, status):
+    reset_state()
+    payload = {"telegram_group_id": "-100123", "telegram_message_id": "42"}
+
+    async def scenario():
+        await main.queue_alert(payload)
+        attempted = asyncio.Event()
+
+        async def fake_request(*args, **kwargs):
+            attempted.set()
+            return SimpleNamespace(status_code=status)
+
+        monkeypatch.setattr(main, "api_request", fake_request)
+        task = asyncio.create_task(main.alert_sender_loop())
+        await asyncio.wait_for(attempted.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert main._read_spooled_alerts() == [payload]
+
+    asyncio.run(scenario())
+
+
+def test_truncated_utf8_record_does_not_block_replay_or_get_discarded():
+    reset_state()
+    first = {"telegram_group_id": "-1001", "telegram_message_id": "1"}
+    second = {"telegram_group_id": "-1001", "telegram_message_id": "2"}
+    corrupt = b'{"text":"\xc3'
+    main.ALERT_SPOOL_PATH.write_bytes(
+        (json.dumps(first) + "\n").encode() + corrupt
+    )
+
+    asyncio.run(main._replay_spooled_alerts())
+    assert main.alert_queue.get_nowait() == first
+    main.alert_queue.task_done()
+
+    asyncio.run(main.queue_alert(second))
+    assert main._read_spooled_alerts() == [first, second]
+    main._remove_spooled_alert(first)
+    assert corrupt + b"\n" in main.ALERT_SPOOL_PATH.read_bytes()
+    assert main._read_spooled_alerts() == [second]
+    main._remove_spooled_alert(second)
+    assert main.ALERT_SPOOL_PATH.read_bytes() == corrupt + b"\n"
+    reset_state()
 
 
 def test_apply_monitoring_config_supports_source_fields_and_legacy_groups():
@@ -170,7 +263,8 @@ def test_source_resolution_is_independent_and_uses_canonical_peer_ids(monkeypatc
 
     assert set(main.monitored_source_chat_ids) == {-100111}
     assert main.source_health_states["id:1"]["status"] == "ready"
-    assert main.source_health_states["id:1"]["telegram_chat_id"] == -100111
+    assert main.source_health_states["id:1"]["resolved_chat_id"] == "-100111"
+    assert main._source_health_payload()["reports"][0]["resolved_chat_id"] == "-100111"
     assert main.source_health_states["id:2"]["status"] == "access_error"
 
 

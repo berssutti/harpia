@@ -8,8 +8,10 @@ from sqlalchemy import (
     Boolean,
     Text,
     UniqueConstraint,
+    func,
 )
 from datetime import datetime, timezone
+import uuid
 from database import Base
 
 
@@ -24,13 +26,25 @@ class Watchlist(Base):
     value = Column(String, index=True, unique=True)
     added_at = Column(DateTime(timezone=True), default=utcnow)
     is_active = Column(Boolean, default=True)
+    __table_args__ = (
+        Index("uq_watchlist_value_lower", func.lower(value), unique=True),
+    )
 
 
 class MonitoredGroup(Base):
     __tablename__ = "monitored_groups"
     id = Column(Integer, primary_key=True, index=True)
     telegram_chat_id = Column(String, index=True, nullable=True)
+    resolved_chat_id = Column(String(64), nullable=True)
+    source_token = Column(String(32), nullable=False, default=lambda: uuid.uuid4().hex)
     name = Column(String, index=True)
+    __table_args__ = (
+        Index(
+            "uq_monitored_groups_normalized_name",
+            func.lower(func.ltrim(name, "@")),
+            unique=True,
+        ),
+    )
 
 
 class Credentials(Base):
@@ -48,6 +62,7 @@ class RetentionSettings(Base):
     __tablename__ = "retention_settings"
     id = Column(Integer, primary_key=True)
     retention_days = Column(Integer, nullable=False, default=30)
+    enabled = Column(Boolean, nullable=False, default=True)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
@@ -94,6 +109,7 @@ class Alert(Base):
         Index("ix_alerts_timestamp_type", "timestamp", "target_type"),
         Index("ix_alerts_group_timestamp", "telegram_group_id", "timestamp"),
         Index("ix_alerts_target_timestamp", "target_value", "timestamp"),
+        Index("ix_alerts_received_at", "received_at"),
     )
 
 

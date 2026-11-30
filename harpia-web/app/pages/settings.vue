@@ -63,7 +63,7 @@
             <h4 class="label-caps">Sessão do Telegram</h4>
             <span class="status-desc data-mono text-muted">Encerra esta sessão e solicita um novo código de acesso.</span>
           </div>
-          <button type="button" class="btn btn-secondary" :disabled="sessionResetting" @click="showResetModal = true">
+          <button type="button" class="btn btn-secondary" :disabled="sessionResetting" @click="openResetModal">
             {{ sessionResetting ? 'Encerrando...' : 'Iniciar nova sessão' }}
           </button>
         </div>
@@ -214,7 +214,7 @@
 
     <!-- Reset Telegram Session Confirmation Modal -->
     <div v-if="showResetModal" class="modal-overlay" @click.self="closeResetModal">
-      <div class="modal-content reset-modal" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
+      <div class="modal-content reset-modal" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title" @keydown="trapModalFocus">
         <button type="button" class="modal-close" aria-label="Fechar" @click="closeResetModal">×</button>
         <h3 id="reset-modal-title" class="modal-title label-caps">Iniciar nova sessão?</h3>
         <p class="text-muted reset-modal-description">
@@ -222,10 +222,10 @@
           novo código de acesso (e a senha 2FA, se necessário). As demais sessões da sua conta não serão afetadas.
         </p>
 
-        <p v-if="resetError" class="auth-error data-mono">{{ resetError }}</p>
+        <p v-if="resetError" class="auth-error data-mono" role="alert">{{ resetError }}</p>
 
         <div class="modal-actions">
-          <button type="button" class="btn btn-secondary" @click="closeResetModal">Cancelar</button>
+          <button ref="resetCancelButtonEl" type="button" class="btn btn-secondary" @click="closeResetModal">Cancelar</button>
           <button type="button" class="btn btn-danger" :disabled="sessionResetting" @click="requestNewSession">
             {{ sessionResetting ? 'Encerrando...' : 'Encerrar sessão' }}
           </button>
@@ -235,7 +235,7 @@
 
     <!-- Telegram Auth Modal -->
     <div v-if="authMode && showAuthModal" class="modal-overlay" @click.self="closeAuthModal">
-      <div class="modal-content auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+      <div class="modal-content auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title" @keydown="trapModalFocus">
         <button type="button" class="modal-close" aria-label="Fechar" @click="closeAuthModal">×</button>
         <h3 id="auth-modal-title" class="modal-title label-caps">Autenticação do Telegram</h3>
         <p class="text-muted auth-modal-description">{{ authDescription }}</p>
@@ -256,7 +256,7 @@
             />
           </div>
 
-          <p v-if="authError" class="auth-error data-mono">{{ authError }}</p>
+          <p v-if="authError" class="auth-error data-mono" role="alert">{{ authError }}</p>
 
           <div class="modal-actions">
             <button type="button" class="btn btn-secondary" @click="closeAuthModal">Cancelar</button>
@@ -281,7 +281,10 @@ const authError = ref('')
 const authSubmitting = ref(false)
 const showAuthModal = ref(false)
 const authInputEl = ref(null)
+const authTriggerEl = ref(null)
 const showResetModal = ref(false)
+const resetCancelButtonEl = ref(null)
+const resetTriggerEl = ref(null)
 const sessionResetting = ref(false)
 const resetError = ref('')
 const hasApiHash = ref(false)
@@ -306,6 +309,15 @@ const credentials = ref({
 const showSaved = ref(false)
 let statusInterval = null
 let savedTimeout = null
+
+const handleSettingsVisibilityChange = () => {
+  if (statusInterval) clearInterval(statusInterval)
+  statusInterval = null
+  if (!document.hidden) {
+    loadSystemStatus()
+    statusInterval = setInterval(loadSystemStatus, 10_000)
+  }
+}
 
 const authMode = computed(() => {
   const status = systemStatus.value?.telegram?.status
@@ -361,7 +373,8 @@ const serviceStatuses = computed(() => {
   ]
 })
 
-const openAuthModal = async () => {
+const openAuthModal = async (event) => {
+  if (event?.currentTarget) authTriggerEl.value = event.currentTarget
   authError.value = ''
   showAuthModal.value = true
   await nextTick()
@@ -371,12 +384,44 @@ const openAuthModal = async () => {
 const closeAuthModal = () => {
   showAuthModal.value = false
   authError.value = ''
+  nextTick(() => authTriggerEl.value?.focus())
+}
+
+const openResetModal = async (event) => {
+  if (event?.currentTarget) resetTriggerEl.value = event.currentTarget
+  resetError.value = ''
+  showResetModal.value = true
+  await nextTick()
+  resetCancelButtonEl.value?.focus()
 }
 
 const closeResetModal = () => {
   if (sessionResetting.value) return
   showResetModal.value = false
   resetError.value = ''
+  nextTick(() => resetTriggerEl.value?.focus())
+}
+
+const trapModalFocus = (event) => {
+  if (event.key !== 'Tab') return
+
+  const focusableElements = [...event.currentTarget.querySelectorAll(
+    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+  )]
+  if (!focusableElements.length) {
+    event.preventDefault()
+    return
+  }
+
+  const first = focusableElements[0]
+  const last = focusableElements[focusableElements.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
 }
 
 const waitForAuthPrompt = async () => {
@@ -401,7 +446,7 @@ const requestNewSession = async () => {
     await waitForAuthPrompt()
   } catch (e) {
     console.error('Failed to start a new Telegram session', e)
-    resetError.value = e?.data?.detail || 'Não foi possível iniciar uma nova sessão. Tente novamente.'
+    resetError.value = apiErrorMessage(e, 'Não foi possível iniciar uma nova sessão. Tente novamente.')
   } finally {
     sessionResetting.value = false
   }
@@ -434,14 +479,15 @@ onMounted(async () => {
   await loadSystemStatus()
   await loadRetention()
 
-  // Refresh system status every 10 seconds
-  statusInterval = setInterval(loadSystemStatus, 10000)
+  document.addEventListener('visibilitychange', handleSettingsVisibilityChange)
+  handleSettingsVisibilityChange()
   window.addEventListener('keydown', handleKeydown)
 })
 
 onUnmounted(() => {
   if (statusInterval) clearInterval(statusInterval)
   if (savedTimeout) clearTimeout(savedTimeout)
+  document.removeEventListener('visibilitychange', handleSettingsVisibilityChange)
   window.removeEventListener('keydown', handleKeydown)
 })
 
@@ -486,7 +532,7 @@ const loadRetention = async () => {
     retentionDays.value = data.retention_days
     retentionEnabled.value = Boolean(data.enabled)
     savedRetentionEnabled.value = retentionEnabled.value
-    savedRetentionDays.value = retentionEnabled.value ? data.retention_days : null
+    savedRetentionDays.value = data.retention_days
     retentionLoaded.value = true
     retentionError.value = ''
   } catch (e) {
@@ -499,7 +545,7 @@ const saveRetention = async () => {
   if (savingRetention.value) return
 
   const days = retentionDays.value
-  if (!Number.isInteger(days) || days < 1 || days > 3650) {
+  if (retentionEnabled.value && (!Number.isInteger(days) || days < 1 || days > 3650)) {
     retentionError.value = 'Informe um prazo inteiro entre 1 e 3650 dias.'
     retentionSaved.value = ''
     return
@@ -522,11 +568,14 @@ const saveRetention = async () => {
   try {
     const result = await $fetch(`${config.public.apiBase}/settings/retention`, {
       method: 'POST',
-      body: { enabled: retentionEnabled.value, retention_days: days }
+      body: {
+        enabled: retentionEnabled.value,
+        retention_days: retentionEnabled.value ? days : (savedRetentionDays.value || 30)
+      }
     })
     retentionEnabled.value = Boolean(result.enabled)
     savedRetentionEnabled.value = retentionEnabled.value
-    savedRetentionDays.value = retentionEnabled.value ? result.retention_days : null
+    savedRetentionDays.value = result.retention_days
     retentionDays.value = result.retention_days
     retentionSaved.value = result.deleted_alerts > 0
       ? `Prazo salvo. ${result.deleted_alerts} alerta(s) antigo(s) removido(s).`
@@ -535,7 +584,7 @@ const saveRetention = async () => {
         : 'Retenção automática desativada; os alertas existentes foram mantidos.'
   } catch (e) {
     console.error('Failed to save alert retention settings', e)
-    retentionError.value = e?.data?.detail || 'Não foi possível salvar a retenção. Tente novamente.'
+    retentionError.value = apiErrorMessage(e, 'Não foi possível salvar a retenção. Tente novamente.')
   } finally {
     savingRetention.value = false
   }
@@ -612,7 +661,7 @@ const saveCredentials = async () => {
     }, 3000)
   } catch (e) {
     console.error('Failed to save credentials', e)
-    credentialsError.value = e?.data?.detail || 'Não foi possível salvar as credenciais. Tente novamente.'
+    credentialsError.value = apiErrorMessage(e, 'Não foi possível salvar as credenciais. Tente novamente.')
   } finally {
     savingCredentials.value = false
   }

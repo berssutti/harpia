@@ -3,12 +3,19 @@
     <header class="app-header">
       <div class="header-left"></div>
       <div class="nav-dropdown-container">
-        <button class="dropdown-trigger" @click="toggleDropdown" aria-label="Menu de Navegação">
+        <button
+          type="button"
+          class="dropdown-trigger"
+          aria-label="Menu de navegação"
+          aria-controls="app-navigation-menu"
+          :aria-expanded="isDropdownOpen"
+          @click="toggleDropdown"
+        >
           <span class="trigger-icon">☰</span>
           <span class="trigger-text label-caps">Navegar</span>
         </button>
         <transition name="dropdown-fade">
-          <div v-if="isDropdownOpen" class="dropdown-menu">
+          <nav v-if="isDropdownOpen" id="app-navigation-menu" class="dropdown-menu" aria-label="Navegação principal">
             <NuxtLink to="/" class="dropdown-item" @click="closeDropdown">
               <span class="icon">🎯</span>
               <span class="label-caps">Painel</span>
@@ -17,7 +24,7 @@
               <span class="icon">⚙️</span>
               <span class="label-caps">Configurações</span>
             </NuxtLink>
-          </div>
+          </nav>
         </transition>
       </div>
       <div class="header-spacer"></div>
@@ -54,12 +61,18 @@ const handleOutsideClick = (event: MouseEvent) => {
   }
 };
 
+const handleKeydown = (event: KeyboardEvent) => {
+  if (event.key === 'Escape') closeDropdown();
+};
+
 onMounted(() => {
   window.addEventListener('click', handleOutsideClick);
+  window.addEventListener('keydown', handleKeydown);
 });
 
 onUnmounted(() => {
   window.removeEventListener('click', handleOutsideClick);
+  window.removeEventListener('keydown', handleKeydown);
 });
 </script>
 
@@ -103,6 +116,12 @@ onUnmounted(() => {
   gap: 8px;
   padding: 8px 16px;
   transition: all 0.2s ease;
+}
+
+.dropdown-trigger:focus-visible,
+.dropdown-item:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 .dropdown-trigger:hover {
@@ -194,5 +213,16 @@ onUnmounted(() => {
   font-size: var(--fs-label);
   font-weight: 600;
   letter-spacing: 0.05em;
+}
+
+@media (max-width: 768px) {
+  .main-content {
+    overflow-y: auto;
+  }
+
+  .page-container {
+    overflow: visible;
+    padding: 20px 16px;
+  }
 }
 </style>

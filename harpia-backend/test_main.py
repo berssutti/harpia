@@ -8,7 +8,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -87,6 +88,137 @@ def test_health_is_public_and_reports_only_real_dependencies():
     assert "opensearch" not in data["components"]
 
 
+def test_alembic_migration_upgrades_existing_retention_table(monkeypatch):
+    migration_engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    monkeypatch.setattr(database, "engine", migration_engine)
+    with migration_engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE retention_settings ("
+            "id INTEGER PRIMARY KEY, retention_days INTEGER NOT NULL, "
+            "updated_at DATETIME NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO retention_settings (id, retention_days, updated_at) "
+            "VALUES (1, 45, '2026-01-01T00:00:00')"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE monitored_groups ("
+            "id INTEGER PRIMARY KEY, telegram_chat_id VARCHAR, name VARCHAR)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO monitored_groups (id, telegram_chat_id, name) "
+            "VALUES (1, NULL, '@legacy')"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE watchlist (id INTEGER PRIMARY KEY, target_type VARCHAR, "
+            "value VARCHAR, is_active BOOLEAN, added_at DATETIME)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE alerts (id VARCHAR PRIMARY KEY, received_at DATETIME)"
+        )
+
+    main.run_database_migrations()
+
+    with migration_engine.connect() as connection:
+        columns = {
+            column["name"]
+            for column in inspect(connection).get_columns("retention_settings")
+        }
+        assert "enabled" in columns
+        assert connection.exec_driver_sql(
+            "SELECT retention_days, enabled FROM retention_settings WHERE id = 1"
+        ).one() == (45, 1)
+        assert connection.exec_driver_sql(
+            "SELECT version_num FROM alembic_version"
+        ).scalar_one() == "0002_indexes_source_identity"
+        group_columns = {
+            column["name"] for column in inspect(connection).get_columns("monitored_groups")
+        }
+        assert "resolved_chat_id" in group_columns
+        assert "source_token" in group_columns
+        for table, expected in (
+            ("watchlist", "uq_watchlist_value_lower"),
+            ("monitored_groups", "uq_monitored_groups_normalized_name"),
+            ("alerts", "ix_alerts_received_at"),
+        ):
+            indexes = connection.exec_driver_sql(f"PRAGMA index_list({table})").all()
+            assert expected in [row[1] for row in indexes]
+    migration_engine.dispose()
+
+
+def test_migration_does_not_log_duplicate_target_values(monkeypatch):
+    migration_engine = create_engine("sqlite:///:memory:", poolclass=StaticPool)
+    monkeypatch.setattr(database, "engine", migration_engine)
+    with migration_engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE watchlist (id INTEGER PRIMARY KEY, target_type VARCHAR, value VARCHAR)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO watchlist (id, target_type, value) VALUES "
+            "(1, 'email', 'Secret@Example.com'), (2, 'email', 'secret@example.com')"
+        )
+    with pytest.raises(RuntimeError) as exc:
+        main.run_database_migrations()
+    assert "secret@example.com" not in str(exc.value).lower()
+    assert "1/2" in str(exc.value)
+    migration_engine.dispose()
+
+
+def test_legacy_migration_preserves_invalid_targets_but_excludes_them_from_snapshot(monkeypatch):
+    migration_engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    monkeypatch.setattr(database, "engine", migration_engine)
+    with migration_engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE watchlist (id INTEGER PRIMARY KEY, target_type VARCHAR, "
+            "value VARCHAR, is_active BOOLEAN, added_at DATETIME)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO watchlist (id, target_type, value, is_active, added_at) VALUES "
+            "(1, 'domain', '.', 1, '2026-01-01'), "
+            "(2, 'domain', '.com', 1, '2026-01-01'), "
+            "(3, 'domain', 'example.com', 1, '2026-01-01'), "
+            "(4, 'cpf', '123.456.789-01', 1, '2026-01-01'), "
+            "(5, 'email', 'not-an-email', 1, '2026-01-01'), "
+            "(6, 'domain', 'inactive.example', 0, '2026-01-01')"
+        )
+
+    main.run_database_migrations()
+
+    legacy_session = sessionmaker(bind=migration_engine)
+    with legacy_session() as db:
+        assert db.query(models.Watchlist).count() == 6
+        assert db.get(models.Watchlist, 1).value == "."
+        assert db.get(models.Watchlist, 2).value == ".com"
+        assert db.get(models.Watchlist, 5).value == "not-an-email"
+
+    def get_legacy_db():
+        with legacy_session() as db:
+            yield db
+
+    main.app.dependency_overrides[database.get_db] = get_legacy_db
+    try:
+        response = client.get("/internal/monitoring-config", headers=AUTH)
+        assert response.status_code == 200
+        assert response.json()["watchlist"] == [
+            {"value": "example.com", "target_type": "domain"},
+            {"value": "12345678901", "target_type": "cpf"},
+        ]
+        listed = client.get("/watchlist/", headers=AUTH)
+        assert listed.status_code == 200
+        assert {item["value"] for item in listed.json()} >= {".", ".com", "not-an-email"}
+    finally:
+        main.app.dependency_overrides[database.get_db] = override_get_db
+        migration_engine.dispose()
+
+
 def test_watchlist_crud():
     created = client.post(
         "/watchlist/",
@@ -115,6 +247,53 @@ def test_invalid_watchlist_target_is_rejected():
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize("value", [".", "..", ".com", "example..com", "-bad.com"])
+def test_invalid_domains_are_rejected(value):
+    response = client.post(
+        "/watchlist/",
+        json={"target_type": "domain", "value": value},
+        headers=AUTH,
+    )
+    assert response.status_code == 422
+
+
+def test_watchlist_cpf_is_stored_normalized_and_duplicates_are_case_insensitive():
+    created = client.post(
+        "/watchlist/",
+        json={"target_type": "cpf", "value": "123.456.789-01"},
+        headers=AUTH,
+    )
+    assert created.status_code == 200
+    assert created.json()["value"] == "12345678901"
+
+    duplicate = client.post(
+        "/watchlist/",
+        json={"target_type": "cpf", "value": "12345678901"},
+        headers=AUTH,
+    )
+    assert duplicate.status_code == 400
+
+
+@pytest.mark.parametrize("value", ["123.456789-01", "123/456/78901", "123..456789-01"])
+def test_malformed_cpf_is_rejected_before_normalization(value):
+    response = client.post(
+        "/watchlist/",
+        json={"target_type": "cpf", "value": value},
+        headers=AUTH,
+    )
+    assert response.status_code == 422
+
+
+def test_group_creation_rejects_normalized_duplicate():
+    assert client.post(
+        "/groups/", json={"name": "@Example"}, headers=AUTH
+    ).status_code == 200
+    duplicate = client.post(
+        "/groups/", json={"name": "example"}, headers=AUTH
+    )
+    assert duplicate.status_code == 400
+
+
 def test_groups_crud():
     created = client.post(
         "/groups/",
@@ -130,6 +309,21 @@ def test_groups_crud():
 
     deleted = client.delete(f"/groups/{group['id']}", headers=AUTH)
     assert deleted.status_code == 200
+
+
+def test_worker_command_poll_limit_preserves_unconsumed_commands():
+    main.worker_commands.add("auth_code", code="11111")
+    main.worker_commands.add("auth_code", code="22222")
+
+    first = client.get(
+        "/internal/worker/commands?limit=1", headers=AUTH
+    ).json()["commands"]
+    second = client.get(
+        "/internal/worker/commands?limit=1", headers=AUTH
+    ).json()["commands"]
+
+    assert first == [{"type": "auth_code", "code": "11111"}]
+    assert second == [{"type": "auth_code", "code": "22222"}]
 
 
 def test_credentials_keep_secret_when_blank_and_mask_public_value():
@@ -184,13 +378,61 @@ def test_internal_monitoring_config_snapshot():
         {"value": "empresa.com", "target_type": "domain"}
     ]
     group = client.get("/groups/", headers=AUTH).json()[0]
+    token = data["groups"][0]["source_token"]
     assert data["groups"] == [
         {
             "id": group["id"],
             "name": "@canal",
             "telegram_chat_id": "-100456",
+            "source_token": token,
         }
     ]
+
+
+def test_ready_source_health_persists_and_returns_resolved_chat_id():
+    group = client.post(
+        "/groups/",
+        json={"name": "@resolved-channel"},
+        headers=AUTH,
+    ).json()
+    token = client.get("/internal/monitoring-config", headers=AUTH).json()["groups"][0]["source_token"]
+    response = client.post(
+        "/internal/worker/sources/health",
+        json={
+            "instance_id": "worker-instance-1",
+            "reports": [
+                {
+                    "group_id": group["id"],
+                    "source_token": token,
+                    "status": "ready",
+                    "resolved_chat_id": "-100123456",
+                }
+            ],
+        },
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    snapshot = client.get("/internal/monitoring-config", headers=AUTH).json()
+    assert snapshot["groups"][0]["resolved_chat_id"] == "-100123456"
+
+
+def test_old_source_report_is_ignored_when_sqlite_reuses_group_id():
+    group = client.post("/groups/", json={"name": "@old"}, headers=AUTH).json()
+    old_token = client.get("/internal/monitoring-config", headers=AUTH).json()["groups"][0]["source_token"]
+    client.delete(f"/groups/{group['id']}", headers=AUTH)
+    replacement = client.post("/groups/", json={"name": "@new"}, headers=AUTH).json()
+    assert replacement["id"] == group["id"]
+    client.post(
+        "/internal/worker/sources/health",
+        json={"instance_id": "old", "reports": [{
+            "group_id": group["id"], "source_token": old_token,
+            "status": "ready", "resolved_chat_id": "-100123",
+        }]},
+        headers=AUTH,
+    )
+    snapshot = client.get("/internal/monitoring-config", headers=AUTH).json()
+    assert snapshot["groups"][0]["source_token"] != old_token
+    assert "resolved_chat_id" not in snapshot["groups"][0]
 
 
 def test_source_health_reports_only_configured_groups_and_exposes_current_details():
@@ -199,6 +441,7 @@ def test_source_health_reports_only_configured_groups_and_exposes_current_detail
         json={"name": "@canal", "telegram_chat_id": "-100123"},
         headers=AUTH,
     ).json()
+    token = client.get("/internal/monitoring-config", headers=AUTH).json()["groups"][0]["source_token"]
     other_group = client.post(
         "/groups/",
         json={"name": "@outro"},
@@ -210,6 +453,7 @@ def test_source_health_reports_only_configured_groups_and_exposes_current_detail
         "reports": [
             {
                 "group_id": group["id"],
+                "source_token": token,
                 "status": "access_error",
                 "detail_code": "channel_private",
             },
@@ -259,6 +503,7 @@ def test_source_status_is_unknown_when_worker_is_stale_or_report_is_from_old_ins
         json={"name": "@canal"},
         headers=AUTH,
     ).json()
+    token = client.get("/internal/monitoring-config", headers=AUTH).json()["groups"][0]["source_token"]
     client.post(
         "/internal/worker/heartbeat",
         json=heartbeat_payload(instance_id="worker-instance-1"),
@@ -268,7 +513,7 @@ def test_source_status_is_unknown_when_worker_is_stale_or_report_is_from_old_ins
         "/internal/worker/sources/health",
         json={
             "instance_id": "worker-instance-1",
-            "reports": [{"group_id": group["id"], "status": "ready"}],
+            "reports": [{"group_id": group["id"], "source_token": token, "status": "ready"}],
         },
         headers=AUTH,
     )
@@ -703,16 +948,32 @@ def test_retention_settings_default_persist_and_validate():
     assert disabled.status_code == 200
     assert disabled.json() == {
         "enabled": False,
-        "retention_days": 30,
+        "retention_days": 45,
         "deleted_alerts": 0,
     }
     assert client.get("/settings/retention", headers=AUTH).json() == {
         "enabled": False,
-        "retention_days": 30,
+        "retention_days": 45,
     }
     assert "retention-disabled-alert" in [
         item["id"] for item in client.get("/feed/history", headers=AUTH).json()
     ]
+    db = TestingSessionLocal()
+    try:
+        saved = db.get(models.RetentionSettings, 1)
+        assert saved is not None
+        assert saved.enabled is False
+        assert saved.retention_days == 45
+    finally:
+        db.close()
+
+    reenabled = client.post(
+        "/settings/retention",
+        json={"enabled": True, "retention_days": 45},
+        headers=AUTH,
+    )
+    assert reenabled.status_code == 200
+    assert reenabled.json()["deleted_alerts"] == 1
 
 
 def test_unconfigured_retention_keeps_old_alerts_visible_and_cleanup_is_noop(

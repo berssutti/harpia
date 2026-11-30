@@ -1,5 +1,6 @@
 from loguru import logger
 import asyncio
+import json
 import os
 import re
 import time
@@ -7,6 +8,7 @@ import uuid
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 from typing import Optional
 
 import httpx
@@ -30,6 +32,9 @@ BACKEND_URL = os.getenv("BACKEND_URL", "http://harpia-backend:8000").rstrip("/")
 BACKEND_API_KEY = os.getenv("HARPIA_API_KEY", "").strip()
 CREDENTIALS_ENDPOINT = "/internal/credentials/telegram"
 SESSION_PATH = Path("session/harpia_session.session")
+ALERT_SPOOL_PATH = Path(
+    os.getenv("WORKER_ALERT_SPOOL_PATH", "session/pending_alerts.jsonl")
+)
 INSTANCE_ID = uuid.uuid4().hex
 
 
@@ -45,6 +50,12 @@ CONFIG_POLL_SECONDS = _positive_int_env("WORKER_CONFIG_POLL_SECONDS", 30)
 HEARTBEAT_SECONDS = _positive_int_env("WORKER_HEARTBEAT_SECONDS", 15)
 COMMAND_POLL_SECONDS = _positive_int_env("WORKER_COMMAND_POLL_SECONDS", 2)
 ALERT_QUEUE_SIZE = _positive_int_env("WORKER_ALERT_QUEUE_SIZE", 1000)
+ALERT_SPOOL_MAX_BYTES = _positive_int_env(
+    "WORKER_ALERT_SPOOL_MAX_BYTES", 128 * 1024 * 1024
+)
+ALERT_SENDER_CONCURRENCY = min(
+    _positive_int_env("WORKER_ALERT_SENDER_CONCURRENCY", 3), 10
+)
 SOURCE_RESOLUTION_TIMEOUT_SECONDS = _positive_int_env(
     "WORKER_SOURCE_RESOLUTION_TIMEOUT_SECONDS", 15
 )
@@ -80,6 +91,8 @@ def set_worker_status(status: str) -> None:
 recent_processed: dict[str, float] = {}
 analyzed_messages = 0
 alert_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=ALERT_QUEUE_SIZE)
+spooled_queued_keys: set[tuple[str, str]] = set()
+spool_lock = RLock()
 
 
 def now_iso() -> str:
@@ -120,14 +133,18 @@ def apply_monitoring_config(data: dict) -> bool:
             if group_id_key
             else f"legacy:{name.lower().replace('@', '') or configured_chat_id}"
         )
-        new_sources.append(
-            {
-                "key": source_key,
-                "id": group_id,
-                "name": name or None,
-                "telegram_chat_id": configured_chat_id,
-            }
-        )
+        source = {
+            "key": source_key,
+            "id": group_id,
+            "name": name or None,
+            "telegram_chat_id": configured_chat_id,
+        }
+        if group.get("source_token"):
+            source["source_token"] = str(group["source_token"])
+        resolved_chat_id = group.get("resolved_chat_id")
+        if resolved_chat_id is not None:
+            source["resolved_chat_id"] = str(resolved_chat_id)
+        new_sources.append(source)
 
     sources_changed = new_sources != monitoring_sources
     changed = (
@@ -151,10 +168,13 @@ def apply_monitoring_config(data: dict) -> bool:
                     continue
                 old_chat_id = old_source.get("telegram_chat_id")
                 new_chat_id = new_source.get("telegram_chat_id")
+                old_resolved_id = old_source.get("resolved_chat_id")
+                new_resolved_id = new_source.get("resolved_chat_id")
                 same_configured_source = (
                     old_chat_id == new_chat_id
-                    if old_chat_id is not None or new_chat_id is not None
-                    else old_source.get("name") == new_source.get("name")
+                    and old_resolved_id == new_resolved_id
+                    and old_source.get("name") == new_source.get("name")
+                    and old_source.get("source_token") == new_source.get("source_token")
                 )
                 if same_configured_source:
                     retained_chat_ids[chat_id] = new_source
@@ -247,6 +267,8 @@ def _source_state(
         "telegram_chat_id": source.get("telegram_chat_id"),
         "status": status,
     }
+    if source.get("resolved_chat_id") is not None:
+        state["resolved_chat_id"] = str(source["resolved_chat_id"])
     if detail_code:
         state["detail_code"] = detail_code
     return state
@@ -261,14 +283,21 @@ def _source_candidates(source: dict) -> list:
             # This field is a numeric peer ID, never a username fallback.
             return []
 
+    resolved_chat_id = source.get("resolved_chat_id")
+    if resolved_chat_id is not None and str(resolved_chat_id).strip():
+        try:
+            return [int(resolved_chat_id)]
+        except (TypeError, ValueError):
+            return []
+
     name = source.get("name")
     if name:
         candidate = name.strip()
-        # Legacy snapshots sometimes use a numeric group ID as the name.
-        try:
+        # Positive integers are user peers in Telethon, not group/channel IDs.
+        if re.fullmatch(r"-[0-9]+", candidate):
             candidate = int(candidate)
-        except ValueError:
-            pass
+        elif re.fullmatch(r"[0-9]+", candidate):
+            return []
         return [candidate]
     return []
 
@@ -362,7 +391,7 @@ async def _resolve_one_source(client: TelegramClient, source: dict) -> tuple[dic
                 )
             canonical_id = int(utils.get_peer_id(entity))
             resolved = _source_state(source, "ready")
-            resolved["telegram_chat_id"] = canonical_id
+            resolved["resolved_chat_id"] = str(canonical_id)
             return resolved, canonical_id
         except asyncio.CancelledError:
             raise
@@ -395,8 +424,12 @@ def _source_health_payload() -> dict:
             "group_id": group_id,
             "status": state["status"],
         }
+        if source.get("source_token"):
+            report["source_token"] = source["source_token"]
         if state.get("detail_code") is not None:
             report["detail_code"] = state["detail_code"]
+        if state["status"] == "ready" and state.get("resolved_chat_id") is not None:
+            report["resolved_chat_id"] = str(state["resolved_chat_id"])
         reports.append(report)
     return {"instance_id": INSTANCE_ID, "reports": reports}
 
@@ -611,8 +644,14 @@ async def reconcile_monitoring_sources(client: TelegramClient) -> bool:
         except Exception as exc:
             return source, exc
 
+    semaphore = asyncio.Semaphore(5)
+
+    async def resolve_bounded(source: dict):
+        async with semaphore:
+            return await resolve_with_source(source)
+
     resolution_tasks = [
-        asyncio.create_task(resolve_with_source(source)) for source in sources
+        asyncio.create_task(resolve_bounded(source)) for source in sources
     ]
     health_report_task: Optional[asyncio.Task] = None
     health_report_dirty = False
@@ -766,11 +805,11 @@ async def heartbeat_loop():
         heartbeat_wakeup.clear()
 
 
-async def fetch_worker_commands() -> list[dict]:
+async def fetch_worker_commands(limit: int = 20) -> list[dict]:
     try:
         response = await api_request(
             "GET",
-            "/internal/worker/commands",
+            f"/internal/worker/commands?limit={max(1, min(limit, 20))}",
             retries=2,
             timeout=10.0,
         )
@@ -800,7 +839,11 @@ async def wait_for_credentials() -> tuple[str, str, str]:
         await asyncio.sleep(5)
 
 
-async def wait_for_credentials_change(last_api_id: str, last_api_hash: str):
+async def wait_for_credentials_change(
+    last_api_id: str,
+    last_api_hash: str,
+    last_phone: Optional[str] = None,
+):
     while True:
         await asyncio.sleep(5)
         try:
@@ -808,7 +851,11 @@ async def wait_for_credentials_change(last_api_id: str, last_api_hash: str):
             if response.status_code != 200:
                 continue
             creds = response.json()
-            if creds.get("api_id") != last_api_id or creds.get("api_hash") != last_api_hash:
+            if (
+                creds.get("api_id") != last_api_id
+                or creds.get("api_hash") != last_api_hash
+                or (last_phone is not None and creds.get("phone") != last_phone)
+            ):
                 logger.info("Credentials updated, restarting client...")
                 return
         except Exception:
@@ -862,7 +909,7 @@ async def monitor_session_commands(client: TelegramClient, session_ending: async
 async def wait_for_auth_value(expected_key: str):
     """Polls transient commands until the expected value or a reset arrives."""
     while True:
-        commands = await fetch_worker_commands()
+        commands = await fetch_worker_commands(limit=1)
         for command in commands:
             if command.get("type") == "reset_session":
                 return None
@@ -934,22 +981,158 @@ def mark_message_analyzed(chat_id: int, message_id: int) -> None:
     analyzed_messages += 1
     worker_status["analyzed_messages"] = analyzed_messages
 
-    if len(recent_processed) > 2000:
-        cutoff = now - 120
-        for old_key, seen_at in list(recent_processed.items()):
-            if seen_at < cutoff:
-                del recent_processed[old_key]
+    cutoff = now - 120
+    while recent_processed:
+        oldest_key = next(iter(recent_processed))
+        if len(recent_processed) <= 2000 and recent_processed[oldest_key] >= cutoff:
+            break
+        del recent_processed[oldest_key]
 
 
-def queue_alert(payload: dict) -> None:
+def target_matches(text: str, target_key: str, target_type: str) -> bool:
+    if target_type != "cpf":
+        return bool(target_key) and target_key in text.lower()
+    digits = re.sub(r"\D", "", target_key)
+    if len(digits) != 11:
+        return False
+    formatted = f"{digits[:3]}\\.{digits[3:6]}\\.{digits[6:9]}-{digits[9:]}"
+    pattern = rf"(?<!\d)(?:{digits}|{formatted})(?!\d)"
+    return re.search(pattern, text) is not None
+
+
+async def queue_alert(payload: dict) -> None:
+    persisted = False
+    try:
+        await asyncio.to_thread(_append_spooled_alert, payload)
+        persisted = True
+    except OSError as exc:
+        logger.error(f"Could not persist a matched alert to the local spool: {exc}")
     try:
         alert_queue.put_nowait(payload)
+        spooled_queued_keys.add(_alert_key(payload))
     except asyncio.QueueFull:
-        logger.error("Alert queue is full; dropping a hit.")
+        if persisted:
+            logger.error("Alert queue is full; hit remains in the local spool.")
+        else:
+            logger.error("Alert queue and spool are unavailable; hit was lost.")
+
+
+def _alert_key(payload: dict) -> tuple[str, str]:
+    return (
+        str(payload.get("telegram_group_id") or ""),
+        str(payload.get("telegram_message_id") or ""),
+    )
+
+
+def _read_spooled_alerts() -> list[dict]:
+    with spool_lock:
+        return _read_spooled_alerts_locked()
+
+
+def _read_spooled_alerts_locked() -> list[dict]:
+    try:
+        spool = ALERT_SPOOL_PATH.open("rb")
+    except FileNotFoundError:
+        return []
+    alerts = []
+    with spool:
+        for line_number, line in enumerate(spool, start=1):
+            try:
+                value = json.loads(line)
+                if not isinstance(value, dict):
+                    raise ValueError("record is not an object")
+                alerts.append(value)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                logger.error(
+                    f"Skipping malformed record in alert spool at line {line_number}; "
+                    "raw bytes are retained for inspection."
+                )
+    return alerts
+
+
+def _append_spooled_alert(payload: dict) -> None:
+    with spool_lock:
+        _append_spooled_alert_locked(payload)
+
+
+def _append_spooled_alert_locked(payload: dict) -> None:
+    ALERT_SPOOL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    serialized = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    current_size = ALERT_SPOOL_PATH.stat().st_size if ALERT_SPOOL_PATH.exists() else 0
+    separator = b""
+    if current_size:
+        with ALERT_SPOOL_PATH.open("rb") as spool:
+            spool.seek(-1, os.SEEK_END)
+            if spool.read(1) != b"\n":
+                separator = b"\n"
+    if current_size + len(separator) + len(serialized) > ALERT_SPOOL_MAX_BYTES:
+        raise OSError("alert spool size limit reached")
+    descriptor = os.open(
+        ALERT_SPOOL_PATH,
+        os.O_CREAT | os.O_APPEND | os.O_WRONLY,
+        0o600,
+    )
+    with os.fdopen(descriptor, "ab") as spool:
+        spool.write(separator)
+        spool.write(serialized)
+        spool.flush()
+        os.fsync(spool.fileno())
+    os.chmod(ALERT_SPOOL_PATH, 0o600)
+
+
+async def _replay_spooled_alerts() -> None:
+    for payload in await asyncio.to_thread(_read_spooled_alerts):
+        key = _alert_key(payload)
+        if key in spooled_queued_keys:
+            continue
+        try:
+            alert_queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            return
+        spooled_queued_keys.add(key)
+
+
+def _remove_spooled_alert(payload: dict) -> None:
+    with spool_lock:
+        _remove_spooled_alert_locked(payload)
+
+
+def _remove_spooled_alert_locked(payload: dict) -> None:
+    key = _alert_key(payload)
+    try:
+        with ALERT_SPOOL_PATH.open("rb") as spool:
+            lines = spool.readlines()
+    except FileNotFoundError:
+        return
+    remaining = []
+    for line in lines:
+        try:
+            item = json.loads(line)
+            if isinstance(item, dict) and _alert_key(item) == key:
+                continue
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            pass
+        remaining.append(line)
+    if remaining:
+        temporary_path = ALERT_SPOOL_PATH.with_suffix(
+            ALERT_SPOOL_PATH.suffix + ".tmp"
+        )
+        descriptor = os.open(
+            temporary_path,
+            os.O_CREAT | os.O_TRUNC | os.O_WRONLY,
+            0o600,
+        )
+        with os.fdopen(descriptor, "wb") as spool:
+            spool.writelines(remaining)
+            spool.flush()
+            os.fsync(spool.fileno())
+        os.replace(temporary_path, ALERT_SPOOL_PATH)
+    else:
+        ALERT_SPOOL_PATH.unlink(missing_ok=True)
 
 
 async def alert_sender_loop():
-    """Sends hits to the API and retries until the backend accepts them."""
+    """Sends persisted hits to the API and retries until accepted."""
     while True:
         payload = await alert_queue.get()
         try:
@@ -968,13 +1151,20 @@ async def alert_sender_loop():
                         logger.info(
                             f"Alerta enviado ao backend ({result.get('status', 'ok')})."
                         )
+                        await asyncio.to_thread(_remove_spooled_alert, payload)
+                        spooled_queued_keys.discard(_alert_key(payload))
                         break
-                    if 400 <= response.status_code < 500:
+                    if response.status_code in (400, 413, 422):
                         logger.error(
                             "Backend rejected an alert "
                             f"({response.status_code}): {response.text[:200]}"
                         )
+                        await asyncio.to_thread(_remove_spooled_alert, payload)
+                        spooled_queued_keys.discard(_alert_key(payload))
                         break
+                    logger.warning(
+                        f"Backend returned {response.status_code}; retaining alert for retry."
+                    )
                 except Exception as exc:
                     logger.warning(f"Failed to send alert to backend: {exc}")
 
@@ -982,6 +1172,7 @@ async def alert_sender_loop():
                 delay = min(delay * 2, 60)
         finally:
             alert_queue.task_done()
+            await _replay_spooled_alerts()
 
 
 def build_event_handler():
@@ -1009,24 +1200,28 @@ def build_event_handler():
             if source is None:
                 return
 
-            chat = await event.get_chat()
-            chat_username = getattr(chat, "username", None)
             chat_id = str(canonical_chat_id)
 
             mark_message_analyzed(canonical_chat_id, event.id)
 
             text = event.raw_text or ""
-            lowered = text.lower()
-            for target_key, (target_value, target_type) in list(watchlist.items()):
-                if not target_key or target_key not in lowered:
-                    continue
-
+            match = next(
+                (
+                    (target_value, target_type)
+                    for target_key, (target_value, target_type) in watchlist.items()
+                    if target_matches(text, target_key, target_type)
+                ),
+                None,
+            )
+            if match is not None:
+                target_value, target_type = match
+                chat = await event.get_chat()
+                chat_username = getattr(chat, "username", None)
+                event_date = event_date.astimezone(timezone.utc)
                 chat_name = (
-                    getattr(chat, "title", None)
-                    or chat_username
-                    or chat_id
+                    getattr(chat, "title", None) or chat_username or chat_id
                 )
-                queue_alert(
+                await queue_alert(
                     {
                         "target_value": target_value,
                         "target_type": target_type,
@@ -1034,12 +1229,10 @@ def build_event_handler():
                         "telegram_group_name": str(chat_name),
                         "telegram_message_id": str(event.id),
                         "message_text": text,
-                        "timestamp": now_iso(),
+                        "timestamp": event_date.isoformat(),
                     }
                 )
                 logger.info("Hit found for a monitored target!")
-                # Match the previous behavior: only the first target per message.
-                break
         except Exception as exc:
             logger.error(f"Error processing Telegram message: {exc}")
 
@@ -1054,7 +1247,7 @@ async def telegram_loop():
             api_id_int = int(api_id)
         except ValueError:
             logger.error(f"Invalid API ID: '{api_id}'. API ID must be an integer.")
-            await wait_for_credentials_change(api_id, api_hash)
+            await wait_for_credentials_change(api_id, api_hash, phone)
             continue
 
         global monitoring_started_at
@@ -1124,7 +1317,15 @@ async def telegram_loop():
                     "Invalid API ID/Hash combination. "
                     "Please check your credentials in the UI."
                 )
-                await wait_for_credentials_change(api_id, api_hash)
+                await wait_for_credentials_change(api_id, api_hash, phone)
+            elif type(exc).__name__ in {
+                "AuthKeyUnregisteredError",
+                "SessionRevokedError",
+            }:
+                logger.warning("Telegram session is revoked; requesting fresh login.")
+                remove_session_file()
+                set_worker_status("restarting")
+                await asyncio.sleep(2)
             else:
                 logger.error(f"Error starting Telegram Client: {exc}")
                 set_worker_status("restarting")
@@ -1158,11 +1359,16 @@ async def run():
 
     background_tasks: list[asyncio.Task] = []
     try:
+        SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+        await _replay_spooled_alerts()
         await refresh_monitoring_config()
         background_tasks = [
             asyncio.create_task(heartbeat_loop()),
             asyncio.create_task(config_poll_loop()),
-            asyncio.create_task(alert_sender_loop()),
+            *[
+                asyncio.create_task(alert_sender_loop())
+                for _ in range(ALERT_SENDER_CONCURRENCY)
+            ],
         ]
         await telegram_loop()
     finally:

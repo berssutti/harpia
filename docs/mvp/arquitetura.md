@@ -35,6 +35,8 @@ O sistema é dividido em três aplicações e um arquivo de banco:
 3. Se nenhum alvo for encontrado, a mensagem é descartada imediatamente.
 4. Se houver um *Match* (Hit), o Worker envia o payload para `POST /internal/alerts` na API.
 5. A API valida, deduplica e persiste o alerta no SQLite **antes** de publicar o evento no SSE.
+
+Hits confirmados pela Watchlist entram primeiro em um spool JSONL local no volume da sessão do worker. O spool é limitado por `WORKER_ALERT_SPOOL_MAX_BYTES` (128 MiB por padrão), reprocessado após reinício e removido item a item quando a API confirma sucesso ou rejeição permanente. O envio usa três emissores concorrentes por padrão; o backend mantém a idempotência por grupo e ID da mensagem.
 6. O envio é idempotente: a chave única `(telegram_group_id, telegram_message_id)` evita duplicatas quando o Worker repete uma requisição.
 
 ### Fluxo B: Atualização da Watchlist e dos Grupos
@@ -62,22 +64,25 @@ O sistema é dividido em três aplicações e um arquivo de banco:
 
 ### 5.1. SQLite (Esquema Relacional)
 * **Tabela `watchlist`:** `id` (PK), `target_type` (cpf, email, domain), `value`, `added_at`, `is_active`.
-* **Tabela `monitored_groups`:** `id` (PK), `telegram_chat_id`, `name`.
+* **Tabela `monitored_groups`:** `id` (PK), configured `telegram_chat_id`, worker-resolved `resolved_chat_id`, `name`.
 * **Tabela `credentials`:** `id` (PK), `service`, `api_id`, `api_hash`, `phone`.
 * **Tabela `alerts`:** `id` (UUID, PK), `target_value`, `target_type`, `telegram_group_id`, `telegram_group_name`, `telegram_message_id`, `message_text`, `timestamp`, `received_at`.
   * Índices por data, alvo, tipo e grupo.
   * Restrição única em `(telegram_group_id, telegram_message_id)` para idempotência.
 * **Tabela `worker_state`:** linha única (`id = 1`) com status, versão, instância, último heartbeat, contadores e tamanho da configuração.
+* **Tabela `retention_settings`:** política persistente de retenção, incluindo o estado ligado/desligado e o prazo mais recente.
 
 A pesquisa textual usa `LIKE` com filtros indexados nos campos mais seletivos. O SQLite FTS5 pode ser adicionado se o volume de alertas justificar; não é necessário para o MVP.
 
+As migrações Alembic são aplicadas pelo backend antes de começar a servir. A migração inicial verifica alvos/grupos duplicados após normalização e para com uma mensagem indicando os valores que precisam de resolução antes de criar os índices únicos.
+
 ### 5.2. Retenção
-O Harpia persiste exclusivamente mensagens que deram match na Watchlist. Mensagens sem match não são gravadas. Alertas históricos permanecem no SQLite mesmo se o alvo for removido da Watchlist.
+O Harpia persiste exclusivamente mensagens que deram match na Watchlist. Mensagens sem match não são gravadas. Alertas históricos permanecem no SQLite mesmo se o alvo for removido da Watchlist. A política é opt-in; desativá-la mantém o último prazo salvo para uma ativação posterior.
 
 ## 6. Segurança e Operação
 * Endpoints de dados e `/internal/*` exigem `X-API-Key`; `/system/health` é público.
-* O proxy Nuxt injeta a API key no servidor e bloqueia `/internal/*`.
+* O proxy Nuxt injeta a API key no servidor, bloqueia `/internal/*` e valida `Origin` em mutações. Atrás de reverse proxy, configure `HARPIA_UI_ORIGIN` com a origem pública exata.
 * Credenciais do Telegram ficam em texto plano no SQLite (limitação atual do MVP), mas o hash é mascarado nas respostas públicas.
 * A sessão do Telethon é um segredo e fica em `harpia-worker/session/`.
 * Healthcheck do backend valida o SQLite; o healthcheck do worker consulta `/internal/worker/status` e só passa após a autenticação no Telegram.
-* Backup do SQLite deve considerar WAL ou usar a API de backup do próprio SQLite. Não há migrations (Alembic) implementadas neste MVP.
+* Backup do SQLite deve considerar WAL ou usar a API de backup do próprio SQLite.

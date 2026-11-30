@@ -1,4 +1,11 @@
 services:
+  harpia-web-test:
+    build:
+      context: ./harpia-web
+      target: test
+    profiles: ["test"]
+    command: ["npm", "test"]
+
   harpia-web:
     build:
       context: ./harpia-web
@@ -13,8 +20,11 @@ services:
       - NUXT_API_KEY=${HARPIA_API_KEY:?HARPIA_API_KEY must be set in .env}
       - NUXT_UI_USER=${HARPIA_UI_USER:-admin}
       - NUXT_UI_PASSWORD=${HARPIA_UI_PASSWORD:?HARPIA_UI_PASSWORD must be set in .env}
+      - NUXT_APP_ORIGIN=${HARPIA_UI_ORIGIN:-}
     depends_on:
-      - harpia-backend
+      harpia-backend:
+        condition: service_healthy
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
@@ -40,6 +50,7 @@ services:
       timeout: 10s
       retries: 3
       start_period: 10s
+    restart: unless-stopped
 
   harpia-worker:
     build:
@@ -50,8 +61,11 @@ services:
       - WORKER_CONFIG_POLL_SECONDS=${WORKER_CONFIG_POLL_SECONDS:-30}
       - WORKER_HEARTBEAT_SECONDS=${WORKER_HEARTBEAT_SECONDS:-15}
       - WORKER_COMMAND_POLL_SECONDS=${WORKER_COMMAND_POLL_SECONDS:-2}
+      - WORKER_ALERT_SPOOL_MAX_BYTES=${WORKER_ALERT_SPOOL_MAX_BYTES:-134217728}
+      - WORKER_ALERT_SENDER_CONCURRENCY=${WORKER_ALERT_SENDER_CONCURRENCY:-3}
     depends_on:
-      - harpia-backend
+      harpia-backend:
+        condition: service_healthy
     volumes:
       - ./harpia-worker/session:/app/session
     healthcheck:
@@ -67,3 +81,4 @@ services:
       timeout: 10s
       retries: 3
       start_period: 60s
+    restart: unless-stopped

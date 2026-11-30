@@ -5,7 +5,7 @@ Harpia is a self-hosted Telegram threat-intelligence "radar". It monitors only c
 ## Services and data flow (`docker-compose.yml`)
 
 - `harpia-web` — Nuxt 4 dashboard on `:3000`. Source lives in `harpia-web/app/` (Nuxt 4 layout), not a root `pages/`. The browser talks only to the same-origin Nitro proxy under `/api` (`harpia-web/server/api/[...path].ts`), which injects the server-side API key; `runtimeConfig.public.apiBase` is `/api`.
-- `harpia-backend` — FastAPI on `:8000`. CRUD for watchlist/groups/credentials, internal worker endpoints, health, SQLite queries and the SSE feed. SQLite is `harpia-backend/db/harpia.db`, created on startup and volume-mounted; there are no migrations.
+- `harpia-backend` — FastAPI on `:8000`. CRUD for watchlist/groups/credentials, internal worker endpoints, health, SQLite queries and the SSE feed. SQLite is `harpia-backend/db/harpia.db`, volume-mounted and upgraded with Alembic before serving requests.
 - `harpia-worker` — Telethon ingestor. Polls the API for a full monitoring snapshot, sends hits and heartbeats over HTTP, and polls transient UI commands. It never opens SQLite.
 
 There is no Redis or OpenSearch. The worker/backend contract is HTTP only:
@@ -31,10 +31,16 @@ Telegram auth codes and 2FA passwords are never persisted. They are queued in ba
 - One-off command without starting dependencies: `docker compose run --rm --no-deps harpia-backend <command>`
 - Backend tests (currently pass): `docker compose run --rm --no-deps harpia-backend pytest -q`
 - Worker tests (currently pass): `docker compose run --rm --no-deps harpia-worker pytest -q`
+- Web tests (currently pass): `docker compose run --rm --no-deps harpia-web-test`
 - Follow logs: `docker compose logs -f harpia-worker`
 - Health checks: `curl http://localhost:8000/system/health` (readiness, public) and `/system/status` (UI status payload, requires `X-API-Key`).
 - Frontend production build check (currently passes): `docker compose build harpia-web`
 - Stop: `docker compose down`
+
+The backend runs `alembic upgrade head` automatically on startup and fails to
+start if a migration cannot safely proceed. The baseline migration checks for
+case/`@`-normalized watchlist or group duplicates before installing unique
+indexes; resolve reported conflicts before restarting.
 
 The compose `harpia-web` service runs the built Nitro server, not `nuxt dev`; there is no live-reload service configured. Rebuild `harpia-web` to see frontend changes.
 
@@ -52,9 +58,9 @@ The compose `harpia-web` service runs the built Nitro server, not `nuxt dev`; th
 
 ## Test harness status (verified)
 
-- Backend: 14 tests pass with the command above. Tests replace the API's DB dependency with an in-memory SQLite database and set their own `HARPIA_API_KEY` before import.
-- Worker: 3 tests pass with the command above. They cover configuration snapshot replacement and analyzed-message deduplication.
-- Web: `docker compose build harpia-web` is the valid compile check. The runtime image contains only `.output` (no `package.json` or `node_modules`), and `vitest.config.ts` imports `@vitejs/plugin-vue`, which is not declared, so the Vitest suite still has no working harness.
+- Backend tests replace the API's DB dependency with in-memory SQLite and set their own `HARPIA_API_KEY` before import. They include upgrading a legacy retention table.
+- Worker tests cover configuration snapshots, source resolution, command delivery, CPF matching and analyzed-message deduplication.
+- Web: `docker compose build harpia-web` is the production compile check. Vitest runs in the separate `harpia-web-test` Docker target; the runtime image contains only `.output`.
 
 Test files are included in backend/worker images so `docker compose run` can execute them; `.dockerignore` still excludes databases and Telegram sessions.
 
@@ -62,8 +68,8 @@ Test files are included in backend/worker images so `docker compose run` can exe
 
 - Python services use top-level imports (`import models`, `from database import Base`); run them from the service directory (`/app` in Docker), not as packages.
 - The worker does not write to SQLite and the frontend never talks to SQLite. All persistence goes through the backend.
-- Watchlist matching is case-insensitive substring matching on the raw text. Only the first matched target per message is persisted. There is no CPF normalization or regex matching.
-- Group matching uses `MonitoredGroup.name` only (lowercased, `@` removed), compared against chat ID or username. `telegram_chat_id` is stored but ignored by the worker.
+- Watchlist matching is case-insensitive substring matching for email/domain and exact formatted-or-unformatted CPF matching. Only the first matched target per message is persisted.
+- Source resolution prefers configured `telegram_chat_id`, then the worker-resolved canonical ID, then the configured name. Incoming messages are matched by canonical Telegram chat ID; a configured ID is not silently replaced by a name fallback.
 - Only active watchlist rows (`is_active == true`) are included in the worker snapshot. The UI has no deactivate action today, so all rows are normally active.
 - Credentials are stored in plaintext in SQLite, but the public API returns a masked `api_hash` (`********`); only `/internal/credentials/{service}` returns the real value to the worker. A blank `api_hash` on update keeps the stored secret.
 - The API is authenticated with `X-API-Key` and fails closed (503) when `HARPIA_API_KEY` is unset. CORS allows no origins unless `HARPIA_CORS_ORIGINS` lists them.
@@ -71,7 +77,7 @@ Test files are included in backend/worker images so `docker compose run` can exe
 - `feed/history` filters server-side with `q`, `target`, `target_type`, `group`, `start`, `end`, `limit`, and `skip`. Text search is SQLite `LIKE`; FTS5 has not been added.
 - A worker heartbeat is fresh for 90 seconds. The compose healthcheck intentionally fails until Telegram auth succeeds, so an unhealthy worker container can still be running normally during first-time login.
 - The feed renders message text as inert Vue text nodes (`highlightTarget()` returns `{text, match}` parts). Do not reintroduce `v-html`; message content is attacker-controlled.
-- `docs/mvp/` describes the current architecture after the Redis/OpenSearch removal. Migrations and credential encryption are still not implemented.
+- `docs/mvp/` describes the current architecture after the Redis/OpenSearch removal. Credentials are still plaintext in SQLite.
 
 ## Frontend conventions
 
@@ -80,4 +86,5 @@ Test files are included in backend/worker images so `docker compose run` can exe
 - Feed: initial `/feed/history`, then SSE `/feed/stream`. Settings polls `/system/status` every 10 seconds. All requests go through the same-origin `/api` proxy.
 - The Settings status list shows Telegram, the worker heartbeat, and SQLite. There are no Redis/OpenSearch indicators anymore.
 
-No CI, linter, formatter, typecheck, or migration tooling is configured.
+Alembic migrations are configured and applied on backend startup. No CI,
+linter, formatter, or typecheck is configured.

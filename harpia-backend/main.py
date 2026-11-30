@@ -3,7 +3,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import text, or_
+from sqlalchemy import func, text, or_
 from loguru import logger
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -12,6 +12,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from concurrent.futures import Future
 from typing import Optional
+from pathlib import Path
 from urllib.parse import urlsplit
 import asyncio
 import json
@@ -20,6 +21,8 @@ import re
 import secrets
 import time
 import uuid
+from alembic import command
+from alembic.config import Config
 
 import models
 import schemas
@@ -28,6 +31,7 @@ import database
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     logger.info("Starting Harpia Backend API")
+    await asyncio.to_thread(run_database_migrations)
     try:
         await asyncio.to_thread(run_retention_cleanup)
     except Exception:
@@ -122,9 +126,16 @@ if CORS_ORIGINS:
         allow_headers=["X-API-Key", "Content-Type"],
     )
 
-models.Base.metadata.create_all(bind=database.engine)
-
 VALID_TARGET_TYPES = {"email", "domain", "cpf"}
+
+
+def run_database_migrations() -> None:
+    config = Config(str(Path(__file__).with_name("alembic.ini")))
+    config.set_main_option(
+        "script_location",
+        str(Path(__file__).with_name("migrations")),
+    )
+    command.upgrade(config, "head")
 
 
 def normalize_group_key(name: str) -> str:
@@ -137,10 +148,25 @@ def is_valid_target(target_type: str, value: str) -> bool:
     if target_type == "email":
         return re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", value) is not None
     if target_type == "cpf":
-        return re.fullmatch(r"\d{3}\.?\d{3}\.?\d{3}-?\d{2}", value) is not None
+        return re.fullmatch(
+            r"(?:\d{11}|\d{3}\.\d{3}\.\d{3}-\d{2})", value
+        ) is not None
     if target_type == "domain":
-        return "." in value and "@" not in value
+        if len(value) > 253 or "@" in value:
+            return False
+        labels = value.split(".")
+        return len(labels) >= 2 and all(
+            1 <= len(label) <= 63
+            and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label)
+            for label in labels
+        )
     return False
+
+
+def normalize_target_value(target_type: str, value: str) -> str:
+    if target_type == "cpf":
+        return re.sub(r"\D", "", value)
+    return value
 
 
 class EventBroker:
@@ -154,6 +180,7 @@ class EventBroker:
         self._subscribers: dict[
             asyncio.Queue, Optional[asyncio.AbstractEventLoop]
         ] = {}
+        self._lock = Lock()
 
     def subscribe(self) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=100)
@@ -161,11 +188,13 @@ class EventBroker:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        self._subscribers[queue] = loop
+        with self._lock:
+            self._subscribers[queue] = loop
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue) -> None:
-        self._subscribers.pop(queue, None)
+        with self._lock:
+            self._subscribers.pop(queue, None)
 
     @staticmethod
     def _enqueue(queue: asyncio.Queue, message) -> None:
@@ -177,7 +206,9 @@ class EventBroker:
     def publish(self, payload: dict, event_name: Optional[str] = None) -> None:
         message = json.dumps(payload, ensure_ascii=False)
         item = (event_name, message) if event_name else message
-        for queue, loop in list(self._subscribers.items()):
+        with self._lock:
+            subscribers = list(self._subscribers.items())
+        for queue, loop in subscribers:
             if loop is not None and loop.is_running():
                 loop.call_soon_threadsafe(self._enqueue, queue, item)
             else:
@@ -219,14 +250,14 @@ class CommandQueue:
             while len(self._commands) > self._max_items:
                 self._commands.popleft()
 
-    def consume_all(self) -> list[dict]:
+    def consume_all(self, limit: Optional[int] = None) -> list[dict]:
         with self._lock:
             self._prune()
-            commands = [
-                {"type": command.type, **command.payload}
-                for command in self._commands
-            ]
-            self._commands.clear()
+            count = len(self._commands) if limit is None else max(0, limit)
+            commands = []
+            for _ in range(min(count, len(self._commands))):
+                command = self._commands.popleft()
+                commands.append({"type": command.type, **command.payload})
             return commands
 
 
@@ -329,11 +360,23 @@ def purge_expired_alerts(
     now: Optional[datetime] = None,
 ) -> int:
     cutoff = (now or utcnow()) - timedelta(days=retention_days)
-    return (
-        db.query(models.Alert)
-        .filter(models.Alert.received_at < cutoff)
-        .delete(synchronize_session=False)
-    )
+    deleted = 0
+    while True:
+        expired_ids = [
+            alert_id
+            for (alert_id,) in db.query(models.Alert.id)
+            .filter(models.Alert.received_at < cutoff)
+            .order_by(models.Alert.received_at, models.Alert.id)
+            .limit(500)
+            .all()
+        ]
+        if not expired_ids:
+            return deleted
+        deleted += (
+            db.query(models.Alert)
+            .filter(models.Alert.id.in_(expired_ids))
+            .delete(synchronize_session=False)
+        )
 
 
 def _publish_feed_reset(retention_days: int, deleted_alerts: int) -> None:
@@ -351,7 +394,7 @@ def run_retention_cleanup() -> int:
     db = database.SessionLocal()
     try:
         settings = get_retention_settings(db)
-        if settings is None:
+        if settings is None or not settings.enabled:
             return 0
         deleted_alerts = purge_expired_alerts(db, settings.retention_days)
         db.commit()
@@ -485,11 +528,12 @@ def get_health(db: Session = Depends(database.get_db)):
 
 @app.get("/system/status")
 def get_system_status(db: Session = Depends(database.get_db)):
+    db_status = check_database(db)
     state = get_worker_state(db)
     analyzed_total = state.analyzed_total if state else 0
     retention_settings = db.get(models.RetentionSettings, 1)
     alerts_query = db.query(models.Alert)
-    if retention_settings is not None:
+    if retention_settings is not None and retention_settings.enabled:
         alerts_query = alerts_query.filter(
             models.Alert.received_at
             >= utcnow() - timedelta(days=retention_settings.retention_days)
@@ -499,7 +543,10 @@ def get_system_status(db: Session = Depends(database.get_db)):
     return {
         "telegram": telegram_status_payload(state),
         "worker": worker_status_payload(state),
-        "database": {"status": "online", "detail": "SQLite"},
+        "database": {
+            "status": "online" if db_status == "UP" else "offline",
+            "detail": "SQLite",
+        },
         "stats": {
             "analyzed_messages": analyzed_total,
             "alerts": alerts_count,
@@ -511,7 +558,7 @@ def get_system_status(db: Session = Depends(database.get_db)):
 def read_retention_settings(db: Session = Depends(database.get_db)):
     settings = get_retention_settings(db)
     return {
-        "enabled": settings is not None,
+        "enabled": settings.enabled if settings is not None else False,
         "retention_days": (
             settings.retention_days if settings else DEFAULT_RETENTION_DAYS
         ),
@@ -524,26 +571,21 @@ def update_retention_settings(
     db: Session = Depends(database.get_db),
 ):
     settings = get_retention_settings(db)
-    previous_retention_days = (
-        settings.retention_days if settings is not None else None
-    )
-    if not data.enabled:
-        if settings is not None:
-            db.delete(settings)
-            db.commit()
-        return {
-            "enabled": False,
-            "retention_days": DEFAULT_RETENTION_DAYS,
-            "deleted_alerts": 0,
-        }
-
+    previous_enabled = settings.enabled if settings is not None else False
+    previous_retention_days = settings.retention_days if settings is not None else None
     if settings is None:
-        settings = models.RetentionSettings(id=1)
+        settings = models.RetentionSettings(
+            id=1,
+            retention_days=data.retention_days,
+            enabled=data.enabled,
+        )
         db.add(settings)
     settings.retention_days = data.retention_days
+    settings.enabled = data.enabled
     settings.updated_at = utcnow()
-    should_purge_now = (
-        previous_retention_days is None
+    should_purge_now = data.enabled and (
+        not previous_enabled
+        or previous_retention_days is None
         or settings.retention_days < previous_retention_days
     )
     deleted_alerts = (
@@ -554,11 +596,12 @@ def update_retention_settings(
     db.commit()
     _publish_feed_reset(settings.retention_days, deleted_alerts)
     logger.info(
-        f"Alert retention updated to {settings.retention_days} days; "
+        f"Alert retention {'enabled' if data.enabled else 'disabled'} at "
+        f"{settings.retention_days} days; "
         f"{deleted_alerts} expired alerts removed."
     )
     return {
-        "enabled": True,
+        "enabled": settings.enabled,
         "retention_days": settings.retention_days,
         "deleted_alerts": deleted_alerts,
     }
@@ -570,7 +613,13 @@ def read_watchlist(
     limit: int = Query(100, ge=1, le=500),
     db: Session = Depends(database.get_db),
 ):
-    return db.query(models.Watchlist).offset(skip).limit(limit).all()
+    return (
+        db.query(models.Watchlist)
+        .order_by(models.Watchlist.id)
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
 
 
 @app.post("/watchlist/", response_model=schemas.WatchlistResponse)
@@ -580,15 +629,22 @@ def create_watchlist_item(item: schemas.WatchlistCreate, db: Session = Depends(d
 
     if not is_valid_target(target_type, value):
         raise HTTPException(status_code=422, detail="Invalid target value")
+    value = normalize_target_value(target_type, value)
 
-    db_item = db.query(models.Watchlist).filter(models.Watchlist.value == value).first()
+    db_item = db.query(models.Watchlist).filter(
+        func.lower(models.Watchlist.value) == value.lower()
+    ).first()
     if db_item:
         logger.warning("Tentativa de adicionar target já registrado.")
         raise HTTPException(status_code=400, detail="Target already registered")
 
     db_item = models.Watchlist(target_type=target_type, value=value)
     db.add(db_item)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Target already registered")
     db.refresh(db_item)
     logger.info("Watchlist item adicionado.")
 
@@ -616,6 +672,7 @@ def bulk_create_watchlist_items(
         if not is_valid_target(target_type, value):
             invalid.append(value or item.value or "")
             continue
+        value = normalize_target_value(target_type, value)
 
         key = value.lower()
         if key in seen:
@@ -628,7 +685,14 @@ def bulk_create_watchlist_items(
         seen.add(key)
 
     if added:
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="A target was added concurrently; retry the import.",
+            )
         for db_item in added:
             db.refresh(db_item)
 
@@ -667,7 +731,13 @@ def read_groups(
     limit: int = Query(100, ge=1, le=500),
     db: Session = Depends(database.get_db),
 ):
-    return db.query(models.MonitoredGroup).offset(skip).limit(limit).all()
+    return (
+        db.query(models.MonitoredGroup)
+        .order_by(models.MonitoredGroup.id)
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
 
 
 @app.post("/groups/", response_model=schemas.MonitoredGroupResponse)
@@ -676,12 +746,22 @@ def create_group(group: schemas.MonitoredGroupCreate, db: Session = Depends(data
     if not name or any(ch.isspace() for ch in name):
         raise HTTPException(status_code=422, detail="Invalid group name")
 
+    normalized_name = normalize_group_key(name)
+    if db.query(models.MonitoredGroup.id).filter(
+        func.lower(func.ltrim(models.MonitoredGroup.name, "@")) == normalized_name
+    ).first():
+        raise HTTPException(status_code=400, detail="Group already registered")
+
     db_group = models.MonitoredGroup(
         name=name,
         telegram_chat_id=group.telegram_chat_id,
     )
     db.add(db_group)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Group already registered")
     db.refresh(db_group)
     logger.info("Grupo monitorado adicionado.")
 
@@ -720,7 +800,14 @@ def bulk_create_groups(
         seen.add(key)
 
     if added:
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="A group was added concurrently; retry the import.",
+            )
         for db_group in added:
             db.refresh(db_group)
 
@@ -802,6 +889,7 @@ def save_credentials(creds: schemas.CredentialsCreate, db: Session = Depends(dat
 
 @app.get("/credentials/{service}", response_model=schemas.CredentialsResponse)
 def get_credentials(service: str, db: Session = Depends(database.get_db)):
+    service = service.strip().lower()
     db_creds = db.query(models.Credentials).filter(models.Credentials.service == service).first()
     if not db_creds:
         raise HTTPException(status_code=404, detail="Credentials not found")
@@ -815,6 +903,7 @@ def get_credentials(service: str, db: Session = Depends(database.get_db)):
 )
 def get_credentials_for_worker(service: str, db: Session = Depends(database.get_db)):
     """Full credentials for the ingestion worker. Never exposed through the web proxy."""
+    service = service.strip().lower()
     db_creds = db.query(models.Credentials).filter(models.Credentials.service == service).first()
     if not db_creds:
         raise HTTPException(status_code=404, detail="Credentials not found")
@@ -847,26 +936,39 @@ def start_new_telegram_session(db: Session = Depends(database.get_db)):
     return {"ok": True}
 
 
-@app.get("/internal/monitoring-config", response_model=schemas.MonitoringConfigResponse, include_in_schema=False)
+@app.get(
+    "/internal/monitoring-config",
+    response_model=schemas.MonitoringConfigResponse,
+    response_model_exclude_none=True,
+    include_in_schema=False,
+)
 def get_monitoring_config(db: Session = Depends(database.get_db)):
     """Full configuration snapshot consumed periodically by the worker."""
     watchlist = (
         db.query(models.Watchlist)
         .filter(models.Watchlist.is_active.is_(True))
+        .order_by(models.Watchlist.id)
         .all()
     )
-    groups = db.query(models.MonitoredGroup).all()
+    groups = db.query(models.MonitoredGroup).order_by(models.MonitoredGroup.id).all()
 
     return {
         "watchlist": [
             {"value": item.value, "target_type": item.target_type}
             for item in watchlist
+            if is_valid_target(item.target_type, item.value)
         ],
         "groups": [
             {
                 "id": group.id,
                 "name": group.name,
                 "telegram_chat_id": group.telegram_chat_id,
+                "source_token": group.source_token,
+                **(
+                    {"resolved_chat_id": group.resolved_chat_id}
+                    if group.resolved_chat_id is not None
+                    else {}
+                ),
             }
             for group in groups
         ],
@@ -880,14 +982,16 @@ def receive_source_health_report(
     db: Session = Depends(database.get_db),
 ):
     """Persist the latest health report for sources that are still configured."""
-    configured_ids = {
-        group_id
-        for (group_id,) in db.query(models.MonitoredGroup.id).all()
+    # Serialize the identity check with deletion/recreation of a source.
+    db.execute(text("BEGIN IMMEDIATE"))
+    configured_groups = {
+        group.id: group for group in db.query(models.MonitoredGroup).all()
     }
     reports_by_group_id = {
         report.group_id: report
         for report in payload.reports
-        if report.group_id in configured_ids
+        if report.group_id in configured_groups
+        and report.source_token == configured_groups[report.group_id].source_token
     }
 
     existing_reports = {
@@ -899,6 +1003,9 @@ def receive_source_health_report(
 
     reported_at = utcnow()
     for group_id, report in reports_by_group_id.items():
+        group = configured_groups[group_id]
+        if report.status == "ready" and report.resolved_chat_id is not None:
+            group.resolved_chat_id = report.resolved_chat_id
         source_health = existing_reports.get(group_id)
         if source_health is None:
             source_health = models.GroupSourceHealth(group_id=group_id)
@@ -908,7 +1015,12 @@ def receive_source_health_report(
         source_health.detail_code = report.detail_code
         source_health.reported_at = reported_at
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # A configured group may have been deleted after the snapshot query.
+        db.rollback()
+        logger.debug("Ignored source health report racing with group deletion.")
     return {"ok": True}
 
 
@@ -954,9 +1066,9 @@ def get_groups_status(db: Session = Depends(database.get_db)):
 
 
 @app.get("/internal/worker/commands", include_in_schema=False)
-def consume_worker_commands():
+def consume_worker_commands(limit: int = Query(20, ge=1, le=20)):
     """Consumes transient UI commands. Values are never persisted."""
-    return {"commands": worker_commands.consume_all()}
+    return {"commands": worker_commands.consume_all(limit)}
 
 
 @app.get("/internal/worker/status", include_in_schema=False)
@@ -976,7 +1088,7 @@ def get_worker_status(db: Session = Depends(database.get_db)):
 
 
 @app.post("/internal/worker/heartbeat")
-async def receive_worker_heartbeat(
+def receive_worker_heartbeat(
     heartbeat: schemas.WorkerHeartbeat,
     db: Session = Depends(database.get_db),
 ):
@@ -1012,7 +1124,7 @@ async def receive_worker_heartbeat(
 
 
 @app.post("/internal/alerts", response_model=schemas.AlertIngestResult)
-async def ingest_alert(
+def ingest_alert(
     data: schemas.AlertCreate,
     response: Response,
     db: Session = Depends(database.get_db),
@@ -1100,7 +1212,7 @@ def get_feed_history(
 ):
     query = db.query(models.Alert)
     settings = db.get(models.RetentionSettings, 1)
-    if settings is not None:
+    if settings is not None and settings.enabled:
         query = query.filter(
             models.Alert.received_at
             >= utcnow() - timedelta(days=settings.retention_days)
@@ -1174,6 +1286,17 @@ def _safe_telegram_message_link(link: Optional[str], message_id: Optional[str]) 
     return None
 
 
+def _load_context_alert_snapshot(db: Session, alert_id: str) -> Optional[dict]:
+    alert = db.query(models.Alert).filter(models.Alert.id == alert_id).first()
+    if alert is None:
+        return None
+    return {
+        "telegram_group_id": alert.telegram_group_id,
+        "telegram_message_id": alert.telegram_message_id,
+        "worker_connected": worker_connected(get_worker_state(db)),
+    }
+
+
 @app.post(
     "/feed/{alert_id}/context",
     response_model=schemas.ContextLookupResponse,
@@ -1184,29 +1307,36 @@ async def lookup_alert_reply_context(
     db: Session = Depends(database.get_db),
 ):
     """Fetch a hit's replied-to message on demand; context is never persisted."""
-    alert = db.query(models.Alert).filter(models.Alert.id == str(alert_id)).first()
-    if alert is None:
+    snapshot = await asyncio.to_thread(
+        _load_context_alert_snapshot,
+        db,
+        str(alert_id),
+    )
+    if snapshot is None:
         raise HTTPException(status_code=404, detail="Alert not found")
 
-    if not worker_connected(get_worker_state(db)):
+    if not snapshot["worker_connected"]:
         return {"status": "worker_offline"}
 
     # Alert IDs are database-generated, but only numeric Telegram identifiers
     # can be routed safely to the worker.
     if (
-        re.fullmatch(r"-?[0-9]+", alert.telegram_group_id) is None
-        or re.fullmatch(r"[0-9]+", alert.telegram_message_id) is None
+        re.fullmatch(r"-?[0-9]+", snapshot["telegram_group_id"]) is None
+        or re.fullmatch(r"[0-9]+", snapshot["telegram_message_id"]) is None
     ):
         return {"status": "unavailable"}
 
     request = worker_context_requests.add(
-        alert.telegram_group_id,
-        alert.telegram_message_id,
+        snapshot["telegram_group_id"],
+        snapshot["telegram_message_id"],
     )
     if request is None:
         raise HTTPException(status_code=429, detail="Too many context lookups")
 
     request_id, future = request
+    # The Telegram round-trip can take many seconds; release this SQLite
+    # connection before awaiting the worker.
+    await asyncio.to_thread(db.close)
     try:
         try:
             result = await asyncio.wait_for(

@@ -147,6 +147,8 @@ class MonitoringConfigGroupItem(BaseModel):
     id: int
     name: str
     telegram_chat_id: Optional[str] = None
+    resolved_chat_id: Optional[str] = None
+    source_token: Optional[str] = None
 
 
 class MonitoringConfigResponse(BaseModel):
@@ -162,6 +164,8 @@ class SourceHealthReport(BaseModel):
     group_id: int = Field(strict=True, ge=1)
     status: SourceHealthStatus
     detail_code: Optional[str] = Field(default=None, max_length=128)
+    resolved_chat_id: Optional[str] = Field(default=None, max_length=64)
+    source_token: Optional[str] = Field(default=None, max_length=32)
 
 
 class WorkerSourceHealthReport(BaseModel):

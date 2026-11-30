@@ -11,6 +11,7 @@ export default defineNuxtConfig({
     apiKey: '',
     uiUser: '',
     uiPassword: '',
+    appOrigin: '',
     public: {
       // Same-origin Nitro proxy; the browser never talks to the API directly.
       apiBase: '/api'

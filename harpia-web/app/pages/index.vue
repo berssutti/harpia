@@ -2,20 +2,27 @@
   <div class="dashboard">
     <div class="dashboard-header-container">
       <h1 class="page-title">Painel</h1>
-      
-      <div class="dashboard-tabs">
-        <button 
-          :class="['tab-btn', { active: activeTab === 'feed' }]" 
-          @click="activeTab = 'feed'"
-        >
-          Feed
-        </button>
-        <button 
-          :class="['tab-btn', { active: activeTab === 'watchlist' }]" 
-          @click="activeTab = 'watchlist'"
-        >
-          Watchlist
-        </button>
+      <div class="dashboard-header-actions">
+        <div class="stream-status" :class="`stream-${feedStreamStatus}`" role="status" aria-live="polite">
+          <span class="stream-status-dot" aria-hidden="true"></span>
+          <span>{{ feedStreamStatusLabel }}</span>
+        </div>
+        <div class="dashboard-tabs" role="group" aria-label="Seção do painel">
+          <button
+            :class="['tab-btn', { active: activeTab === 'feed' }]"
+            :aria-pressed="activeTab === 'feed'"
+            @click="activeTab = 'feed'"
+          >
+            Feed
+          </button>
+          <button
+            :class="['tab-btn', { active: activeTab === 'watchlist' }]"
+            :aria-pressed="activeTab === 'watchlist'"
+            @click="activeTab = 'watchlist'"
+          >
+            Watchlist
+          </button>
+        </div>
       </div>
     </div>
     
@@ -24,7 +31,7 @@
       <div :class="['col-feed', { 'active-tab': activeTab === 'feed' }]">
         <div class="metrics">
           <div class="metric-card">
-            <span class="metric-value data-mono">{{ analyzedMessages }}</span>
+            <span class="metric-value data-mono">{{ analyzedMessages ?? '—' }}</span>
             <span class="metric-label label-caps">Mensagens Analisadas</span>
           </div>
           <div class="metric-card">
@@ -32,8 +39,8 @@
             <span class="metric-label label-caps">Hits nesta página</span>
           </div>
           <div class="metric-card">
-            <span class="metric-value data-mono">{{ monitoredGroups }}</span>
-            <span class="metric-label label-caps">Grupos Ativos</span>
+            <span class="metric-value data-mono">{{ monitoredGroups ?? '—' }}</span>
+            <span class="metric-label label-caps">Grupos Configurados</span>
           </div>
         </div>
 
@@ -147,7 +154,7 @@
                 </p>
               </div>
               <div class="alert-footer">
-                <button class="btn btn-secondary" @click="openContextModal(alert)">Contexto Completo</button>
+                <button type="button" class="btn btn-secondary" @click="openContextModal(alert, $event)">Contexto Completo</button>
               </div>
             </div>
 
@@ -196,10 +203,11 @@
       <div :class="['col-watchlist', { 'active-tab': activeTab === 'watchlist' }]">
         <div class="watchlist-section">
           <div class="header-actions">
-            <div class="section-title-tabs">
+            <div class="section-title-tabs" role="group" aria-label="Conteúdo monitorado">
               <button 
                 type="button"
                 :class="['section-tab-btn', 'label-caps', { active: watchlistSubTab === 'targets' }]" 
+                :aria-pressed="watchlistSubTab === 'targets'"
                 @click="switchWatchlistSubTab('targets')"
               >
                 Alvos Monitorados
@@ -207,6 +215,7 @@
               <button 
                 type="button"
                 :class="['section-tab-btn', 'label-caps', { active: watchlistSubTab === 'groups' }]" 
+                :aria-pressed="watchlistSubTab === 'groups'"
                 @click="switchWatchlistSubTab('groups')"
               >
                 Grupos Monitorados
@@ -225,7 +234,8 @@
                 <button
                   type="button"
                   class="btn btn-primary"
-                  @click="showAddModal = true"
+                  ref="addTargetTriggerEl"
+                  @click="openAddTargetModal"
                 >
                   [+] Adicionar Alvo
                 </button>
@@ -242,7 +252,8 @@
                 <button
                   type="button"
                   class="btn btn-primary"
-                  @click="showAddGroupModal = true"
+                  ref="addGroupTriggerEl"
+                  @click="openAddGroupModal"
                 >
                   [+] Adicionar Grupo
                 </button>
@@ -252,7 +263,11 @@
 
           <div v-if="importFeedback" :class="['import-feedback', importFeedback.type]">
             <span>{{ importFeedback.message }}</span>
-            <button type="button" class="btn-close" @click="clearImportFeedback">×</button>
+            <button type="button" class="btn-close" aria-label="Fechar mensagem de importação" @click="clearImportFeedback">×</button>
+          </div>
+          <div v-if="actionFeedback && !showAddModal && !showAddGroupModal" class="action-feedback" role="alert">
+            <span>{{ actionFeedback }}</span>
+            <button type="button" class="btn-close" aria-label="Fechar mensagem" @click="actionFeedback = ''">×</button>
           </div>
 
           <input ref="targetFileInput" type="file" accept=".txt,.csv" class="hidden-file-input" @change="handleTargetFile" />
@@ -260,7 +275,18 @@
 
           <!-- Watchlist (Targets) Tab Content -->
           <div v-if="watchlistSubTab === 'targets'" class="card table-container">
-            <table class="target-table">
+            <div v-if="watchlistLoading && !watchlistLoaded" class="list-message data-mono" role="status" aria-live="polite">
+              Carregando alvos monitorados…
+            </div>
+            <div v-else-if="watchlistError && !watchlistLoaded" class="list-message list-error" role="alert">
+              <span>{{ watchlistError }}</span>
+              <button type="button" class="btn btn-secondary" @click="loadWatchlist">Tentar novamente</button>
+            </div>
+            <div v-else-if="watchlistError" class="list-stale-warning data-mono" role="status">
+              {{ watchlistError }} Exibindo os últimos dados carregados.
+              <button type="button" class="btn btn-secondary" @click="loadWatchlist">Tentar novamente</button>
+            </div>
+            <table v-if="watchlistLoaded || (!watchlistLoading && !watchlistError)" class="target-table">
               <thead>
                 <tr class="label-caps">
                   <th>Alvo</th>
@@ -271,7 +297,7 @@
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="target in targets" :key="target.id">
+                <tr v-for="target in visibleTargets" :key="target.id">
                   <td class="data-mono">{{ target.value }}</td>
                   <td>
                     <span :class="['tag', `tag-${target.type}`]">{{ target.type }}</span>
@@ -284,13 +310,29 @@
                     </span>
                   </td>
                   <td class="actions">
-                    <button class="btn-icon text-danger data-mono" @click="removeTarget(target.id)">[X]</button>
+                    <button
+                      type="button"
+                      class="btn-icon text-danger data-mono"
+                      :aria-label="`Remover alvo ${target.value}`"
+                      @click="removeTarget(target)"
+                    >
+                      Remover
+                    </button>
                   </td>
                 </tr>
               </tbody>
             </table>
+            <nav v-if="targetPageCount > 1" class="list-pagination" aria-label="Paginação da watchlist">
+              <button type="button" class="btn btn-secondary" :disabled="targetPage === 0" @click="targetPage--">
+                Anterior
+              </button>
+              <span class="data-mono">Página {{ targetPage + 1 }} de {{ targetPageCount }}</span>
+              <button type="button" class="btn btn-secondary" :disabled="targetPage >= targetPageCount - 1" @click="targetPage++">
+                Próxima
+              </button>
+            </nav>
 
-            <div v-if="targets.length === 0" class="empty-state">
+            <div v-if="watchlistLoaded && !watchlistError && targets.length === 0" class="empty-state">
               <span class="icon">📋</span>
               <h3 class="label-caps">WATCHLIST VAZIA</h3>
               <p class="data-mono">INSIRA ALVOS PARA INICIAR A TELEMETRIA.</p>
@@ -299,6 +341,17 @@
 
           <!-- Monitored Groups Tab Content -->
           <div v-else-if="watchlistSubTab === 'groups'" class="card table-container">
+            <div v-if="groupsLoading && !groupsLoaded" class="list-message data-mono" role="status" aria-live="polite">
+              Carregando grupos monitorados…
+            </div>
+            <div v-else-if="groupsError && !groupsLoaded" class="list-message list-error" role="alert">
+              <span>{{ groupsError }}</span>
+              <button type="button" class="btn btn-secondary" @click="loadGroups">Tentar novamente</button>
+            </div>
+            <div v-else-if="groupsError" class="list-stale-warning data-mono" role="status">
+              {{ groupsError }} Exibindo os últimos dados carregados.
+              <button type="button" class="btn btn-secondary" @click="loadGroups">Tentar novamente</button>
+            </div>
             <div class="source-health-summary">
               <p class="source-health-explainer data-mono">
                 “Pronta” significa identificada, acessível e preparada para monitoramento; não indica atividade recente.
@@ -317,7 +370,7 @@
                 </button>
               </div>
             </div>
-            <table class="target-table">
+            <table v-if="groupsLoaded || (!groupsLoading && !groupsError)" class="target-table">
               <thead>
                 <tr class="label-caps">
                   <th>Grupo/Canal</th>
@@ -327,7 +380,7 @@
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="group in groups" :key="group.id">
+                <tr v-for="group in visibleGroups" :key="group.id">
                   <td class="data-mono">{{ group.name }}</td>
                   <td class="data-mono text-muted">{{ group.telegram_chat_id || '-' }}</td>
                   <td>
@@ -356,13 +409,29 @@
                     </span>
                   </td>
                   <td class="actions">
-                    <button class="btn-icon text-danger data-mono" @click="removeGroup(group.id)">[X]</button>
+                    <button
+                      type="button"
+                      class="btn-icon text-danger data-mono"
+                      :aria-label="`Remover grupo ${group.name}`"
+                      @click="removeGroup(group)"
+                    >
+                      Remover
+                    </button>
                   </td>
                 </tr>
               </tbody>
             </table>
+            <nav v-if="groupPageCount > 1" class="list-pagination" aria-label="Paginação dos grupos">
+              <button type="button" class="btn btn-secondary" :disabled="groupPage === 0" @click="groupPage--">
+                Anterior
+              </button>
+              <span class="data-mono">Página {{ groupPage + 1 }} de {{ groupPageCount }}</span>
+              <button type="button" class="btn btn-secondary" :disabled="groupPage >= groupPageCount - 1" @click="groupPage++">
+                Próxima
+              </button>
+            </nav>
 
-            <div v-if="groups.length === 0" class="empty-state">
+            <div v-if="groupsLoaded && !groupsError && groups.length === 0" class="empty-state">
               <span class="icon">💬</span>
               <h3 class="label-caps">SEM GRUPOS ATIVOS</h3>
               <p class="data-mono">INSIRA GRUPOS PARA INICIAR O MONITORAMENTO.</p>
@@ -373,21 +442,24 @@
     </div>
 
     <!-- Add Target Modal -->
-    <div v-if="showAddModal" class="modal-overlay" @click.self="showAddModal = false">
-      <div class="modal-content">
-        <h3 class="modal-title label-caps">Novo Alvo</h3>
+    <div v-if="showAddModal" class="modal-overlay" @click.self="closeAddTargetModal">
+      <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="add-target-title" @keydown="trapModalFocus">
+        <h3 id="add-target-title" class="modal-title label-caps">Novo Alvo</h3>
         <form @submit.prevent="addTarget">
+          <p v-if="actionFeedback" class="modal-action-error" role="alert">{{ actionFeedback }}</p>
           <div class="form-group">
-            <label class="form-label">Tipo</label>
-            <select v-model="newTarget.type" class="form-input">
+            <label class="form-label" for="new-target-type">Tipo</label>
+            <select id="new-target-type" v-model="newTarget.type" class="form-input">
               <option value="email">E-mail</option>
               <option value="domain">Domínio</option>
               <option value="cpf">CPF</option>
             </select>
           </div>
           <div class="form-group">
-            <label class="form-label">Valor (Target)</label>
+            <label class="form-label" for="new-target-value">Valor do alvo</label>
             <input 
+              id="new-target-value"
+              ref="newTargetValueEl"
               type="text" 
               v-model="newTarget.value" 
               class="form-input" 
@@ -397,20 +469,23 @@
           </div>
           <div class="form-actions">
             <button type="submit" class="btn btn-primary">Salvar</button>
-            <button type="button" class="btn btn-secondary" @click="showAddModal = false">Cancelar</button>
+            <button type="button" class="btn btn-secondary" @click="closeAddTargetModal">Cancelar</button>
           </div>
         </form>
       </div>
     </div>
 
     <!-- Add Group Modal -->
-    <div v-if="showAddGroupModal" class="modal-overlay" @click.self="showAddGroupModal = false">
-      <div class="modal-content">
-        <h3 class="modal-title label-caps">Novo Grupo</h3>
+    <div v-if="showAddGroupModal" class="modal-overlay" @click.self="closeAddGroupModal">
+      <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="add-group-title" @keydown="trapModalFocus">
+        <h3 id="add-group-title" class="modal-title label-caps">Novo Grupo</h3>
         <form @submit.prevent="addGroup">
+          <p v-if="actionFeedback" class="modal-action-error" role="alert">{{ actionFeedback }}</p>
           <div class="form-group">
-            <label class="form-label">Nome do Canal/Grupo (nome ou @username)</label>
+            <label class="form-label" for="new-group-name">Nome do canal/grupo (nome ou @username)</label>
             <input 
+              id="new-group-name"
+              ref="newGroupNameEl"
               type="text" 
               v-model="newGroupName" 
               class="form-input" 
@@ -443,7 +518,7 @@
           </div>
           <div class="form-actions">
             <button type="submit" class="btn btn-primary">Salvar</button>
-            <button type="button" class="btn btn-secondary" @click="showAddGroupModal = false">Cancelar</button>
+            <button type="button" class="btn btn-secondary" @click="closeAddGroupModal">Cancelar</button>
           </div>
         </form>
       </div>
@@ -451,10 +526,10 @@
 
     <!-- Full Context Modal -->
     <div v-if="showContextModal && selectedAlert" class="modal-overlay" @click.self="closeContextModal">
-      <div class="modal-content context-modal">
+      <div class="modal-content context-modal" role="dialog" aria-modal="true" aria-labelledby="context-modal-title" @keydown="trapModalFocus">
         <div class="modal-header">
-          <h3 class="modal-title label-caps">Detalhes do Alerta</h3>
-          <button class="btn-close" @click="closeContextModal">×</button>
+          <h3 id="context-modal-title" class="modal-title label-caps">Detalhes do Alerta</h3>
+          <button ref="contextCloseButtonEl" type="button" class="btn-close" aria-label="Fechar detalhes do alerta" @click="closeContextModal">×</button>
         </div>
         
         <div class="modal-meta-grid">
@@ -544,7 +619,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
+import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 
 const config = useRuntimeConfig()
 
@@ -553,8 +628,15 @@ const activeTab = ref('feed')
 
 // Feed de Alertas state
 const alerts = ref([])
-const analyzedMessages = ref(0)
-const monitoredGroups = ref(0)
+const analyzedMessages = ref(null)
+const monitoredGroups = ref(null)
+const feedStreamStatus = ref('connecting')
+const feedStreamStatusLabel = computed(() => ({
+  connecting: 'Conectando ao feed ao vivo…',
+  connected: 'Feed ao vivo conectado',
+  reconnecting: 'Reconectando ao feed ao vivo…',
+  disconnected: 'Feed ao vivo desconectado'
+}[feedStreamStatus.value] || 'Status do feed ao vivo indisponível'))
 let eventSource = null
 
 // Feed Filters state
@@ -571,12 +653,15 @@ const feedError = ref('')
 const pageSize = 50
 let feedRequestVersion = 0
 let feedLoadTimer = null
+let feedRefreshAfterOpen = false
 let feedPageResetPending = false
 
 // Context Modal state
 const showContextModal = ref(false)
 const selectedAlert = ref(null)
 const copySuccess = ref(false)
+const contextCloseButtonEl = ref(null)
+const contextTriggerEl = ref(null)
 const replyContext = ref({ status: 'idle' })
 const safeReplyContextLink = computed(() => {
   if (typeof replyContext.value.link !== 'string') return ''
@@ -657,6 +742,10 @@ const loadFeedHistory = async (requestVersion, preserveResults = false) => {
   } finally {
     if (requestVersion === feedRequestVersion) {
       feedLoading.value = false
+      if (feedRefreshAfterOpen) {
+        feedRefreshAfterOpen = false
+        scheduleFeedLoad({ delay: 0, preserveResults: true })
+      }
     }
   }
 }
@@ -748,12 +837,15 @@ const handleFeedEvent = (event) => {
   }
 }
 
-const openContextModal = (alert) => {
+const openContextModal = async (alert, event) => {
   replyContextRequestVersion += 1
   selectedAlert.value = alert
   showContextModal.value = true
+  contextTriggerEl.value = event?.currentTarget || null
   copySuccess.value = false
   replyContext.value = { status: 'idle' }
+  await nextTick()
+  contextCloseButtonEl.value?.focus()
 }
 
 const closeContextModal = () => {
@@ -762,6 +854,7 @@ const closeContextModal = () => {
   selectedAlert.value = null
   copySuccess.value = false
   replyContext.value = { status: 'idle' }
+  nextTick(() => contextTriggerEl.value?.focus())
 }
 
 const fetchRepliedMessage = async () => {
@@ -827,21 +920,42 @@ const copyAlertText = async () => {
 
 // Watchlist state
 const showAddModal = ref(false)
+const addTargetTriggerEl = ref(null)
+const newTargetValueEl = ref(null)
 const newTarget = ref({
   type: 'email',
   value: ''
 })
 const targets = ref([])
+const LIST_PAGE_SIZE = 50
+const targetPage = ref(0)
+const targetPageCount = computed(() => Math.max(1, Math.ceil(targets.value.length / LIST_PAGE_SIZE)))
+const visibleTargets = computed(() =>
+  targets.value.slice(targetPage.value * LIST_PAGE_SIZE, (targetPage.value + 1) * LIST_PAGE_SIZE)
+)
+const watchlistLoading = ref(true)
+const watchlistLoaded = ref(false)
+const watchlistError = ref('')
 
 // Watchlist sub-tab state
 const watchlistSubTab = ref('targets')
 
 // Groups management state
 const showAddGroupModal = ref(false)
+const addGroupTriggerEl = ref(null)
+const newGroupNameEl = ref(null)
 const newGroupName = ref('')
 const newGroupChatId = ref('')
 const groupChatIdError = ref('')
 const groups = ref([])
+const groupPage = ref(0)
+const groupPageCount = computed(() => Math.max(1, Math.ceil(groups.value.length / LIST_PAGE_SIZE)))
+const visibleGroups = computed(() =>
+  groups.value.slice(groupPage.value * LIST_PAGE_SIZE, (groupPage.value + 1) * LIST_PAGE_SIZE)
+)
+const groupsLoading = ref(true)
+const groupsLoaded = ref(false)
+const groupsError = ref('')
 const sourceHealthByGroupId = ref({})
 const sourceHealthLoading = ref(true)
 const sourceHealthRefreshing = ref(false)
@@ -850,23 +964,111 @@ const sourceHealthError = ref('')
 let sourceHealthRequestVersion = 0
 let sourceHealthTimer = null
 
+watch(
+  () => targets.value.length,
+  () => {
+    targetPage.value = Math.min(targetPage.value, targetPageCount.value - 1)
+  }
+)
+watch(
+  () => groups.value.length,
+  () => {
+    groupPage.value = Math.min(groupPage.value, groupPageCount.value - 1)
+  }
+)
+
 // Bulk import state
 const targetFileInput = ref(null)
 const groupFileInput = ref(null)
 const importFeedback = ref(null)
+const actionFeedback = ref('')
+
+const openAddTargetModal = async () => {
+  actionFeedback.value = ''
+  showAddModal.value = true
+  await nextTick()
+  newTargetValueEl.value?.focus()
+}
+
+const closeAddTargetModal = () => {
+  showAddModal.value = false
+  nextTick(() => addTargetTriggerEl.value?.focus())
+}
+
+const openAddGroupModal = async () => {
+  actionFeedback.value = ''
+  showAddGroupModal.value = true
+  await nextTick()
+  newGroupNameEl.value?.focus()
+}
+
+const closeAddGroupModal = () => {
+  showAddGroupModal.value = false
+  nextTick(() => addGroupTriggerEl.value?.focus())
+}
+
+const trapModalFocus = (event) => {
+  if (event.key !== 'Tab') return
+
+  const focusableElements = [...event.currentTarget.querySelectorAll(
+    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+  )]
+  if (!focusableElements.length) {
+    event.preventDefault()
+    return
+  }
+
+  const first = focusableElements[0]
+  const last = focusableElements[focusableElements.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+const handleModalKeydown = (event) => {
+  if (event.key !== 'Escape') return
+
+  if (showContextModal.value) closeContextModal()
+  else if (showAddGroupModal.value) closeAddGroupModal()
+  else if (showAddModal.value) closeAddTargetModal()
+}
+
+const handleDashboardVisibilityChange = () => {
+  if (sourceHealthTimer) clearInterval(sourceHealthTimer)
+  sourceHealthTimer = null
+  if (!document.hidden) {
+    loadGroupsStatus()
+    sourceHealthTimer = setInterval(loadGroupsStatus, 10_000)
+  }
+}
 
 onMounted(async () => {
   // Subscribe before any awaited request so alerts arriving during the initial
   // page load are either delivered live or included in the post-connect refresh.
   eventSource = new EventSource(`${config.public.apiBase}/feed/stream`)
   eventSource.onmessage = handleFeedEvent
-  eventSource.onopen = () => scheduleFeedLoad({ delay: 0, preserveResults: true })
+  eventSource.onopen = () => {
+    feedStreamStatus.value = 'connected'
+    if (feedLoading.value) feedRefreshAfterOpen = true
+    else scheduleFeedLoad({ delay: 0, preserveResults: true })
+  }
+  eventSource.onerror = () => {
+    feedStreamStatus.value = eventSource?.readyState === EventSource.CLOSED
+      ? 'disconnected'
+      : 'reconnecting'
+  }
   eventSource.addEventListener('feed-reset', () => scheduleFeedLoad({ delay: 0 }))
+  window.addEventListener('keydown', handleModalKeydown)
+  document.addEventListener('visibilitychange', handleDashboardVisibilityChange)
 
   try {
     const status = await $fetch(`${config.public.apiBase}/system/status`)
-    if (status && status.stats) {
-      analyzedMessages.value = status.stats.analyzed_messages || 0
+    if (status?.stats?.analyzed_messages != null) {
+      analyzedMessages.value = status.stats.analyzed_messages
     }
   } catch (error) {
     console.error('Error loading dashboard status:', error)
@@ -875,10 +1077,12 @@ onMounted(async () => {
   await Promise.all([
     loadGroups(),
     loadGroupsStatus(),
-    loadFeedHistory(++feedRequestVersion)
+    feedLoadTimer
+      ? Promise.resolve()
+      : loadFeedHistory(++feedRequestVersion)
   ])
   await loadWatchlist()
-  sourceHealthTimer = setInterval(loadGroupsStatus, 10_000)
+  handleDashboardVisibilityChange()
 })
 
 onUnmounted(() => {
@@ -886,6 +1090,8 @@ onUnmounted(() => {
   sourceHealthRequestVersion += 1
   if (feedLoadTimer) clearTimeout(feedLoadTimer)
   if (sourceHealthTimer) clearInterval(sourceHealthTimer)
+  window.removeEventListener('keydown', handleModalKeydown)
+  document.removeEventListener('visibilitychange', handleDashboardVisibilityChange)
   if (eventSource) {
     eventSource.close()
   }
@@ -920,26 +1126,54 @@ const highlightTarget = (text, target) => {
 }
 
 // Watchlist methods
+const loadAllPages = async (path) => {
+  const pageSize = 500
+  const results = []
+  let skip = 0
+  while (true) {
+    const page = await $fetch(`${config.public.apiBase}/${path}`, {
+      query: { limit: pageSize, skip }
+    })
+    if (!Array.isArray(page)) break
+    results.push(...page)
+    if (page.length < pageSize) break
+    skip += page.length
+  }
+  return results
+}
+
 const loadWatchlist = async () => {
+  watchlistLoading.value = true
+  watchlistError.value = ''
   try {
-    const data = await $fetch(`${config.public.apiBase}/watchlist/`)
+    const data = await loadAllPages('watchlist/')
     targets.value = data.map(item => ({
       ...item,
       type: item.target_type,
       added_at: new Date(item.added_at).toISOString().split('T')[0]
     })).reverse()
+    watchlistLoaded.value = true
   } catch (e) {
     console.error('Failed to load watchlist', e)
+    watchlistError.value = 'Não foi possível carregar os alvos monitorados.'
+  } finally {
+    watchlistLoading.value = false
   }
 }
 
 const loadGroups = async () => {
+  groupsLoading.value = true
+  groupsError.value = ''
   try {
-    const data = await $fetch(`${config.public.apiBase}/groups/`)
+    const data = await loadAllPages('groups/')
     groups.value = data
     monitoredGroups.value = data.length
+    groupsLoaded.value = true
   } catch (e) {
     console.error('Failed to load groups', e)
+    groupsError.value = 'Não foi possível carregar os grupos monitorados.'
+  } finally {
+    groupsLoading.value = false
   }
 }
 
@@ -1030,6 +1264,7 @@ const getPlaceholder = () => {
 }
 
 const addTarget = async () => {
+  actionFeedback.value = ''
   try {
     await $fetch(`${config.public.apiBase}/watchlist/`, {
       method: 'POST',
@@ -1040,26 +1275,29 @@ const addTarget = async () => {
     })
     await loadWatchlist()
     newTarget.value.value = ''
-    showAddModal.value = false
+    closeAddTargetModal()
   } catch (e) {
     console.error('Failed to add target', e)
-    alert(e.data?.detail || 'Erro ao adicionar alvo')
+    actionFeedback.value = apiErrorMessage(e, 'Erro ao adicionar alvo.')
   }
 }
 
-const removeTarget = async (id) => {
+const removeTarget = async (target) => {
+  if (!window.confirm(`Remover o alvo “${target.value}” da watchlist? As próximas mensagens com esse alvo deixarão de gerar alertas.`)) return
+  actionFeedback.value = ''
   try {
-    await $fetch(`${config.public.apiBase}/watchlist/${id}`, {
+    await $fetch(`${config.public.apiBase}/watchlist/${target.id}`, {
       method: 'DELETE'
     })
-    targets.value = targets.value.filter(t => t.id !== id)
+    targets.value = targets.value.filter(t => t.id !== target.id)
   } catch (e) {
     console.error('Failed to delete target', e)
-    alert('Erro ao deletar alvo')
+    actionFeedback.value = 'Erro ao remover o alvo. Tente novamente.'
   }
 }
 
 const addGroup = async () => {
+  actionFeedback.value = ''
   const telegramChatId = newGroupChatId.value.trim()
   if (telegramChatId && !/^-?\d+$/.test(telegramChatId)) {
     groupChatIdError.value = 'Informe um Chat ID numérico válido, como -1001234567890, ou deixe o campo vazio.'
@@ -1077,28 +1315,32 @@ const addGroup = async () => {
     })
     groups.value.push(created)
     monitoredGroups.value = groups.value.length
+    groupsLoaded.value = true
+    groupsError.value = ''
     newGroupName.value = ''
     newGroupChatId.value = ''
     groupChatIdError.value = ''
-    showAddGroupModal.value = false
+    closeAddGroupModal()
     await loadGroupsStatus()
   } catch (e) {
     console.error('Failed to add group', e)
-    alert(e.data?.detail || 'Erro ao adicionar grupo')
+    actionFeedback.value = apiErrorMessage(e, 'Erro ao adicionar grupo.')
   }
 }
 
-const removeGroup = async (id) => {
+const removeGroup = async (group) => {
+  if (!window.confirm(`Remover “${group.name}” dos grupos monitorados? O Harpia deixará de acompanhar novas mensagens deste grupo.`)) return
+  actionFeedback.value = ''
   try {
-    await $fetch(`${config.public.apiBase}/groups/${id}`, {
+    await $fetch(`${config.public.apiBase}/groups/${group.id}`, {
       method: 'DELETE'
     })
-    groups.value = groups.value.filter(g => g.id !== id)
+    groups.value = groups.value.filter(g => g.id !== group.id)
     monitoredGroups.value = groups.value.length
     await loadGroupsStatus()
   } catch (e) {
     console.error('Failed to delete group', e)
-    alert('Erro ao deletar grupo')
+    actionFeedback.value = 'Erro ao remover o grupo. Tente novamente.'
   }
 }
 
@@ -1192,7 +1434,7 @@ const handleTargetFile = async (event) => {
     console.error('Failed to import targets', e)
     importFeedback.value = {
       type: 'error',
-      message: e.data?.detail || 'Erro ao importar alvos.'
+      message: apiErrorMessage(e, 'Erro ao importar alvos.')
     }
   }
 }
@@ -1227,7 +1469,7 @@ const handleGroupFile = async (event) => {
     console.error('Failed to import groups', e)
     importFeedback.value = {
       type: 'error',
-      message: e.data?.detail || 'Erro ao importar grupos.'
+      message: apiErrorMessage(e, 'Erro ao importar grupos.')
     }
   }
 }
@@ -1245,10 +1487,51 @@ const handleGroupFile = async (event) => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 16px;
   margin-bottom: 24px;
 }
 
 .dashboard-header-container .page-title {
+  margin-bottom: 0;
+}
+
+.dashboard-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.stream-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-label);
+}
+
+.stream-status-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.stream-connected {
+  color: var(--success);
+}
+
+.stream-reconnecting,
+.stream-connecting {
+  color: var(--warning);
+}
+
+.stream-disconnected {
+  color: var(--danger);
+}
+
+.dashboard-tabs {
   margin-bottom: 0;
 }
 
@@ -1408,6 +1691,25 @@ const handleGroupFile = async (event) => {
   background-color: var(--surface-1);
 }
 
+.list-pagination {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border-color);
+}
+
+.list-pagination .data-mono {
+  color: var(--text-muted);
+  font-size: var(--fs-label);
+  text-align: center;
+}
+
+.list-pagination .btn {
+  font-size: var(--fs-label);
+}
+
 .feed-pagination .data-mono {
   color: var(--text-muted);
   font-size: var(--fs-label);
@@ -1536,6 +1838,20 @@ const handleGroupFile = async (event) => {
   font-size: var(--fs-label);
 }
 
+.action-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border: 1px solid var(--danger);
+  background-color: var(--surface-1);
+  color: var(--danger);
+  font-family: var(--font-mono);
+  font-size: var(--fs-label);
+}
+
 .import-feedback.success {
   border-color: var(--success);
   color: var(--success);
@@ -1596,6 +1912,38 @@ const handleGroupFile = async (event) => {
   width: 100%;
   border: 1px solid var(--border-color);
   background-color: var(--surface-1);
+}
+
+.list-message {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 16px;
+  border-bottom: 1px solid var(--border-color);
+  color: var(--text-muted);
+  font-size: var(--fs-label);
+}
+
+.list-error {
+  color: var(--danger);
+}
+
+.list-stale-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--warning);
+  color: var(--warning);
+  font-size: var(--fs-label);
+}
+
+.list-stale-warning .btn {
+  font-size: var(--fs-label);
 }
 
 .target-table {
@@ -1727,10 +2075,14 @@ const handleGroupFile = async (event) => {
 }
 
 .btn-icon {
+  min-height: 40px;
+  padding: 8px 10px;
   background: none;
-  border: none;
+  border: 1px solid var(--border-color);
   cursor: pointer;
   color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--fs-label);
   transition: color 0.2s;
 }
 
@@ -1743,6 +2095,12 @@ const handleGroupFile = async (event) => {
   gap: 12px;
   margin-top: 24px;
   justify-content: flex-end;
+}
+
+.modal-action-error {
+  margin: 0 0 16px;
+  color: var(--danger);
+  font-size: var(--fs-label);
 }
 
 /* Context Modal custom styles */
@@ -1907,6 +2265,82 @@ const handleGroupFile = async (event) => {
   text-underline-offset: 3px;
 }
 
+@media (max-width: 768px) {
+  .dashboard {
+    height: auto;
+    min-height: 100%;
+    overflow: visible;
+  }
+
+  .dashboard-header-container {
+    align-items: flex-start;
+    flex-direction: column;
+    margin-bottom: 16px;
+  }
+
+  .dashboard-header-actions {
+    width: 100%;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+
+  .dashboard-grid {
+    display: block;
+    flex: initial;
+  }
+
+  .dashboard-grid > .col-feed:not(.active-tab),
+  .dashboard-grid > .col-watchlist:not(.active-tab) {
+    display: none;
+  }
+
+  .dashboard-grid > .col-feed.active-tab,
+  .dashboard-grid > .col-watchlist.active-tab {
+    display: flex;
+    height: auto;
+  }
+
+  .metrics {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+
+  .metric-card {
+    min-width: 0;
+    padding: 12px;
+  }
+
+  .metric-value {
+    font-size: 22px;
+  }
+
+  .metric-label {
+    font-size: 11px;
+    line-height: 1.3;
+  }
+
+  .feed-container {
+    min-height: 50vh;
+    flex: none;
+  }
+
+  .feed {
+    max-height: 55vh;
+  }
+
+  .watchlist-section {
+    height: auto;
+  }
+
+  .table-container {
+    min-height: 45vh;
+    max-height: 65vh;
+    flex: none;
+  }
+}
+
 @media (max-width: 900px) {
   .feed-filter-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1931,6 +2365,33 @@ const handleGroupFile = async (event) => {
   .replied-message-header {
     align-items: stretch;
     flex-direction: column;
+  }
+
+  .dashboard-header-actions {
+    flex-direction: column;
+  }
+
+  .dashboard-tabs {
+    width: 100%;
+  }
+
+  .dashboard-tabs .tab-btn {
+    flex: 1;
+  }
+
+  .watchlist-section .header-actions,
+  .header-buttons {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .header-buttons .btn {
+    width: 100%;
+  }
+
+  .target-table th,
+  .target-table td {
+    padding: 12px;
   }
 }
 </style>

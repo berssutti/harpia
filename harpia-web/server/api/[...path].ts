@@ -50,6 +50,15 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 405, statusMessage: 'Method Not Allowed' })
   }
 
+  if (method !== 'GET') {
+    const origin = getHeader(event, 'origin')
+    const configuredOrigin = String(useRuntimeConfig(event).appOrigin || '').replace(/\/+$/, '')
+    const expectedOrigin = configuredOrigin || getRequestURL(event).origin
+    if (!origin || origin !== expectedOrigin) {
+      throw createError({ statusCode: 403, statusMessage: 'Invalid request origin' })
+    }
+  }
+
   const config = useRuntimeConfig(event)
   const backendUrl = String(config.backendUrl || '').replace(/\/+$/, '')
   const apiKey = String(config.apiKey || '')
@@ -85,6 +94,9 @@ export default defineEventHandler(async (event) => {
   }
 
   let response
+  const controller = new AbortController()
+  const cancelUpstream = () => controller.abort()
+  event.node.res.once('close', cancelUpstream)
   try {
     response = await $fetch.raw(target, {
       method: method as 'GET' | 'POST' | 'DELETE',
@@ -93,8 +105,11 @@ export default defineEventHandler(async (event) => {
       responseType: 'stream',
       ignoreResponseError: true,
       retry: 0,
+      signal: controller.signal,
     })
   } catch (error) {
+    event.node.res.off('close', cancelUpstream)
+    if (controller.signal.aborted) return
     console.error('[api-proxy] upstream request failed', {
       path,
       method,
@@ -117,5 +132,9 @@ export default defineEventHandler(async (event) => {
     event.node.res.flushHeaders?.()
   }
 
-  return sendStream(event, response._data as ReadableStream)
+  try {
+    return await sendStream(event, response._data as ReadableStream)
+  } finally {
+    event.node.res.off('close', cancelUpstream)
+  }
 })
